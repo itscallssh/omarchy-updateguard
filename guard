@@ -1,0 +1,1244 @@
+#!/usr/bin/env python3
+"""Update Guard helper for Omarchy.
+
+Read-only except for its own files under ~/.local/state/omarchy/update-guard and
+~/.cache/omarchy/update-guard. Never runs sudo, never changes packages.
+
+Commands (each prints one JSON document on stdout):
+  pending            what an update would change, from a private pacman database
+  radar              open Omarchy issues that may affect this machine and this update
+  check              health checks for this machine right now
+  watch              compare health with the last baseline; record updates and regressions
+  baseline           take a fresh baseline now (run right before an update)
+  state              print the saved state
+  report <id>        a redacted bug report for an update record (markdown)
+  watch-issue <n> / unwatch-issue <n>
+  selftest
+"""
+
+import datetime as _dt
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+VERSION = "1.0.0"
+REPO = "omacom/omarchy"
+API = "https://api.github.com"
+UA = "omarchy-update-guard/" + VERSION
+
+HOME = os.path.expanduser("~")
+STATE_DIR = os.environ.get("UG_STATE_DIR") or os.path.join(
+    os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "omarchy/update-guard")
+CACHE_DIR = os.environ.get("UG_CACHE_DIR") or os.path.join(
+    os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "omarchy/update-guard")
+PACMAN_LOG = os.environ.get("UG_PACMAN_LOG") or "/var/log/pacman.log"
+ROOT = os.environ.get("UG_ROOT") or ""          # tests point this at a fake /sys and /proc
+FAKE_ISSUES = os.environ.get("UG_FAKE_ISSUES")   # tests: a JSON list of issues instead of GitHub
+CONFIRM_DELAY = float(os.environ.get("UG_CONFIRM_DELAY") or 45)
+
+MAX_BODY = 4000
+MAX_TITLE = 300
+MAX_RESPONSE = 4 * 1024 * 1024
+
+
+# ----------------------------------------------------------------- utilities
+
+def out(doc):
+    sys.stdout.write(json.dumps(doc, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def now():
+    return time.time()
+
+
+def iso(ts):
+    return _dt.datetime.fromtimestamp(ts, _dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def run(argv, timeout=20, env=None, stdin=None):
+    """(code, stdout, stderr); code 127 when missing, 124 on timeout."""
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                           env=env, input=stdin)
+        return p.returncode, p.stdout, p.stderr
+    except FileNotFoundError:
+        return 127, "", ""
+    except subprocess.TimeoutExpired:
+        return 124, "", ""
+    except OSError:
+        return 126, "", ""
+
+
+def read(path, default=None):
+    try:
+        with open(ROOT + path if path.startswith("/") and ROOT else path, encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def private_dir(path):
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    st = os.lstat(path)
+    if not os.path.isdir(path) or os.path.islink(path) or st.st_uid != os.getuid():
+        raise RuntimeError("unsafe directory " + path)
+    return path
+
+
+def load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, doc):
+    private_dir(os.path.dirname(path))
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(doc, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def clip(s, n):
+    s = "" if s is None else str(s)
+    s = "".join(ch for ch in s if ch == "\n" or ch == "\t" or ord(ch) >= 32)
+    return s if len(s) <= n else s[:n - 1] + "\u2026"
+
+
+def strip_epoch(v):
+    return v.split(":", 1)[1] if ":" in v else v
+
+
+# ----------------------------------------------------------------- packages
+
+def installed_packages():
+    if os.environ.get("UG_PACMAN_Q"):
+        code, so = 0, open(os.environ["UG_PACMAN_Q"]).read()
+    else:
+        code, so, _ = run(["pacman", "-Q"], timeout=20)
+    pk = {}
+    if code == 0:
+        for line in so.splitlines():
+            parts = line.split()
+            if len(parts) == 2:
+                pk[parts[0]] = parts[1]
+    return pk
+
+
+def sync_names():
+    if os.environ.get("UG_PACMAN_SLQ"):
+        code, so = 0, open(os.environ["UG_PACMAN_SLQ"]).read()
+    else:
+        code, so, _ = run(["pacman", "-Slq"], timeout=30)
+    return set(so.split()) if code == 0 else set()
+
+
+NOTABLE = ["omarchy", "omarchy-dev", "omarchy-shell", "linux", "linux-omarchy", "linux-lts", "linux-zen",
+           "hyprland", "quickshell", "mesa", "vulkan-radeon", "vulkan-intel", "nvidia", "nvidia-open",
+           "nvidia-open-dkms", "nvidia-utils", "pipewire", "wireplumber", "networkmanager", "iwd",
+           "bluez", "systemd", "linux-firmware", "sof-firmware", "xdg-desktop-portal-hyprland",
+           "hyprlock", "hypridle", "uwsm", "sddm", "limine", "snapper", "glibc", "qt6-base", "chromium",
+           "alacritty", "ghostty", "kitty", "walker", "mako"]
+
+
+def is_notable(name):
+    return name in NOTABLE or name.startswith("linux-omarchy") or name.startswith("nvidia")
+
+
+def pending():
+    """Pending upgrades from a private database (never the real one, never the lock)."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or ""
+    db = None
+    if runtime and os.path.isdir(runtime) and not os.path.islink(runtime):
+        try:
+            db = private_dir(os.path.join(runtime, "omarchy-update-guard-db"))
+        except (OSError, RuntimeError):
+            db = None
+    env = dict(os.environ)
+    if db:
+        env["CHECKUPDATES_DB"] = db
+    env["LC_ALL"] = "C"
+    code, so, se = run(["checkupdates", "--nocolor"], timeout=90, env=env)
+    if code == 127:
+        return {"ok": False, "error": "no-checkupdates", "packages": []}
+    if code == 124:
+        return {"ok": False, "error": "timeout", "packages": []}
+    # checkupdates: 0 updates, 1 failure, 2 nothing to do
+    if code == 1:
+        return {"ok": False, "error": "offline", "packages": []}
+    pk = []
+    for line in so.splitlines()[:2000]:
+        m = re.match(r"^(\S+)\s+(\S+)\s+->\s+(\S+)", line.strip())
+        if m:
+            pk.append({"name": m.group(1), "old": m.group(2), "new": m.group(3)})
+    return {"ok": True, "packages": pk}
+
+
+def update_ready(pk):
+    names = {p["name"] for p in pk}
+    first_done = os.path.exists(os.path.join(HOME, ".local/state/omarchy/done/first-update"))
+    path = os.environ.get("OMARCHY_PATH") or "/usr/share/omarchy"
+    if path != "/usr/share/omarchy" and os.path.isdir(os.path.join(path, ".git")):
+        code, _, _ = run(["omarchy-update-available"], timeout=40)
+        if code == 0:
+            return True
+    if not first_done and os.path.isdir(os.path.join(HOME, ".local/state/omarchy/done")):
+        return len(pk) > 0
+    return "omarchy" in names or "omarchy-dev" in names
+
+
+def reboot_after(pk):
+    for p in pk:
+        n = p["name"]
+        if n.startswith("linux") and not n.startswith("linux-firmware") or n in ("systemd", "glibc", "hyprland", "mesa") \
+                or n.startswith("nvidia"):
+            return True
+    return False
+
+
+def cmd_pending():
+    res = pending()
+    pk = res["packages"]
+    pk.sort(key=lambda p: (not is_notable(p["name"]), p["name"]))
+    om = next((p for p in pk if p["name"] in ("omarchy", "omarchy-dev")), None)
+    doc = {"ok": res["ok"], "error": res.get("error", ""), "count": len(pk), "packages": pk[:400],
+           "ready": update_ready(pk) if res["ok"] else False,
+           "omarchy": om, "reboot": reboot_after(pk), "checked": iso(now())}
+    save_json(os.path.join(CACHE_DIR, "pending.json"), doc)
+    out(doc)
+
+
+# ----------------------------------------------------------------- machine profile
+
+def machine_profile():
+    dmi = "/sys/class/dmi/id/"
+    vendor = (read(dmi + "sys_vendor") or "").lower()
+    product = " ".join(filter(None, [read(dmi + "product_name"), read(dmi + "product_family"),
+                                     read(dmi + "product_version")])).lower()
+    chassis = read(dmi + "chassis_type") or ""
+    laptop = chassis in ("8", "9", "10", "14", "31", "32") or bool(
+        [b for b in os.listdir(ROOT + "/sys/class/power_supply") if b.startswith("BAT")]
+        if os.path.isdir(ROOT + "/sys/class/power_supply") else [])
+    cpuinfo = read("/proc/cpuinfo") or ""
+    cpu = "intel" if "GenuineIntel" in cpuinfo else "amd" if "AuthenticAMD" in cpuinfo else ""
+    arch = os.uname().machine if not ROOT else (read("/arch") or "x86_64")
+    gpus = set()
+    pci = ROOT + "/sys/bus/pci/devices"
+    if os.path.isdir(pci):
+        for d in os.listdir(pci):
+            cls = read("/sys/bus/pci/devices/%s/class" % d) or ""
+            if cls.startswith("0x03"):
+                v = (read("/sys/bus/pci/devices/%s/vendor" % d) or "").lower()
+                gpus.add({"0x10de": "nvidia", "0x1002": "amd", "0x8086": "intel"}.get(v, v))
+    if arch == "aarch64":
+        if "apple" in vendor or os.path.exists(ROOT + "/proc/device-tree/compatible") and \
+                "apple" in (read("/proc/device-tree/compatible") or ""):
+            gpus.add("apple")
+            vendor = vendor or "apple"
+    modules = set()
+    mods = ROOT + "/sys/module"
+    if os.path.isdir(mods):
+        modules = set(os.listdir(mods))
+    secure = None
+    efivars = ROOT + "/sys/firmware/efi/efivars"
+    if os.path.isdir(efivars):
+        for f in os.listdir(efivars):
+            if f.startswith("SecureBoot-"):
+                try:
+                    with open(os.path.join(efivars, f), "rb") as fh:
+                        data = fh.read()
+                    secure = bool(data) and data[-1] == 1
+                except OSError:
+                    pass
+    luks = None
+    blk = ROOT + "/sys/block"
+    if os.path.isdir(blk):
+        luks = False
+        for d in os.listdir(blk):
+            if d.startswith("dm-") and (read("/sys/block/%s/dm/uuid" % d) or "").startswith("CRYPT-LUKS"):
+                luks = True
+    virt = os.environ.get("UG_VIRT")
+    if virt is None:
+        code, so, _ = run(["systemd-detect-virt"], timeout=5)
+        virt = so.strip() if so.strip() else "none"
+    return {"vendor": vendor, "product": product, "laptop": laptop, "cpu": cpu, "arch": arch,
+            "gpus": sorted(gpus), "modules": modules, "secure_boot": secure, "virt": virt, "luks": luks}
+
+
+# ----------------------------------------------------------------- issue matching
+
+STOP_PACKAGES = {
+    "a", "at", "base", "bc", "dialog", "file", "files", "find", "less", "lock", "make", "man", "patch",
+    "screen", "time", "which", "words", "linux", "omarchy", "go", "rust", "python", "git", "tree", "units",
+    "hello", "help", "menu", "update", "wget", "curl", "zip", "unzip", "fuse", "sound", "pass", "gum",
+    "jq", "tmux", "gnome", "kde", "wayland", "font", "fonts", "icons", "theme", "themes", "docker", "lua",
+    "node", "npm", "ruby", "perl", "java", "net", "ssh", "openssh", "vim", "nano", "code", "cups", "power",
+    "dash", "fish", "zsh", "bash", "boot", "keyboard", "mouse", "audio", "video", "image", "camera",
+    "ufw", "sudo", "polkit", "snap", "cmake", "meson", "ninja", "nodejs", "steam", "obsidian", "spotify",
+    "signal", "slack", "discord", "zoom", "terminal", "plugin", "plugins", "shell", "mise", "starship",
+    "fzf", "rg", "bat", "eza", "fd", "btop", "htop", "lazygit", "neovim", "nvim", "yay", "paru",
+}
+
+# a word in a title that names hardware, with a test against this machine;
+# None from the test means "can't tell", which never excludes an issue
+def _has_mod(p, *names):
+    return any(n in p["modules"] for n in names) if p["modules"] else None
+
+
+HARDWARE = {
+    "nvidia": lambda p: "nvidia" in p["gpus"],
+    "geforce": lambda p: "nvidia" in p["gpus"],
+    "rtx": lambda p: "nvidia" in p["gpus"],
+    "gtx": lambda p: "nvidia" in p["gpus"],
+    "nouveau": lambda p: _has_mod(p, "nouveau"),
+    "radeon": lambda p: "amd" in p["gpus"],
+    "amdgpu": lambda p: "amd" in p["gpus"],
+    "amd": lambda p: "amd" in p["gpus"],
+    "ryzen": lambda p: p["cpu"] == "amd",
+    "intel": lambda p: "intel" in p["gpus"] or p["cpu"] == "intel",
+    "i915": lambda p: _has_mod(p, "i915"),
+    "framework": lambda p: "framework" in p["vendor"],
+    "thinkpad": lambda p: "thinkpad" in p["product"],
+    "xps": lambda p: "xps" in p["product"],
+    "dell": lambda p: "dell" in p["vendor"],
+    "lenovo": lambda p: "lenovo" in p["vendor"],
+    "asus": lambda p: "asus" in p["vendor"],
+    "rog": lambda p: "rog" in p["product"],
+    "zenbook": lambda p: "zenbook" in p["product"],
+    "vivobook": lambda p: "vivobook" in p["product"],
+    "expertbook": lambda p: "expertbook" in p["product"],
+    "razer": lambda p: "razer" in p["vendor"],
+    "msi": lambda p: "micro-star" in p["vendor"] or "msi" in p["vendor"],
+    "acer": lambda p: "acer" in p["vendor"],
+    "samsung": lambda p: "samsung" in p["vendor"],
+    "huawei": lambda p: "huawei" in p["vendor"],
+    "tuxedo": lambda p: "tuxedo" in p["vendor"],
+    "system76": lambda p: "system76" in p["vendor"],
+    "surface": lambda p: "surface" in p["product"],
+    "macbook": lambda p: "apple" in p["vendor"],
+    "imac": lambda p: "apple" in p["vendor"],
+    "t2": lambda p: "apple" in p["vendor"],
+    "asahi": lambda p: "apple" in p["gpus"],
+    "snapdragon": lambda p: p["arch"] == "aarch64",
+    "qualcomm": lambda p: p["arch"] == "aarch64",
+    "aarch64": lambda p: p["arch"] == "aarch64",
+    "arm64": lambda p: p["arch"] == "aarch64",
+    "vm": lambda p: p["virt"] != "none",
+    "vmware": lambda p: p["virt"] != "none",
+    "virtualbox": lambda p: p["virt"] != "none",
+    "qemu": lambda p: p["virt"] != "none",
+    "kvm": lambda p: p["virt"] != "none",
+    "parallels": lambda p: p["virt"] != "none",
+    "hybrid": lambda p: len(p["gpus"]) >= 2,
+    "laptop": lambda p: p["laptop"],
+    "iwlwifi": lambda p: _has_mod(p, "iwlwifi"),
+    "ath11k": lambda p: _has_mod(p, "ath11k", "ath11k_pci"),
+    "ath12k": lambda p: _has_mod(p, "ath12k"),
+    "mt7921": lambda p: _has_mod(p, "mt7921e", "mt7921_common"),
+    "mt7925": lambda p: _has_mod(p, "mt7925e", "mt7925_common"),
+    "rtw89": lambda p: _has_mod(p, "rtw89_core", "rtw89_pci"),
+    "brcmfmac": lambda p: _has_mod(p, "brcmfmac"),
+    "apple": lambda p: "apple" in p["vendor"] or "apple" in p["gpus"],
+    "legion": lambda p: "legion" in p["product"],
+    "yoga": lambda p: "yoga" in p["product"],
+    "ideapad": lambda p: "ideapad" in p["product"],
+    "victus": lambda p: "victus" in p["product"],
+    "omen": lambda p: "omen" in p["product"],
+    "elitebook": lambda p: "elitebook" in p["product"],
+    "zbook": lambda p: "zbook" in p["product"],
+    "precision": lambda p: "precision" in p["product"],
+    "latitude": lambda p: "latitude" in p["product"],
+    "inspiron": lambda p: "inspiron" in p["product"],
+    "magicbook": lambda p: "magicbook" in p["product"],
+    "honor": lambda p: "honor" in p["vendor"],
+    "steam": None,
+    "ally": lambda p: "ally" in p["product"],
+    "xbox": lambda p: "xbox" in p["product"],
+    "gpd": lambda p: "gpd" in p["vendor"],
+    "minisforum": lambda p: "minisforum" in p["vendor"] or "micro computer" in p["vendor"],
+    "beelink": lambda p: "beelink" in p["vendor"],
+    "gigabyte": lambda p: "gigabyte" in p["vendor"],
+    "aorus": lambda p: "aorus" in p["product"],
+    "alienware": lambda p: "alienware" in p["vendor"] or "alienware" in p["product"],
+    "medion": lambda p: "medion" in p["vendor"],
+    "clevo": lambda p: "clevo" in p["vendor"],
+    "slimbook": lambda p: "slimbook" in p["vendor"],
+    "chromebook": lambda p: "google" in p["vendor"],
+    "nuc": lambda p: "nuc" in p["product"],
+    "navi": lambda p: "amd" in p["gpus"],
+    "uhd": lambda p: "intel" in p["gpus"],
+    "iris": lambda p: "intel" in p["gpus"],
+    "displaylink": None,   # handled through packages
+    "secureboot": lambda p: p["secure_boot"],
+    "luks": lambda p: p["luks"],
+}
+
+# words that start a hardware name (macbookpro16, mt7925e, thinkpad-x1)
+HARDWARE_PREFIX = [
+    ("macbook", lambda p: "apple" in p["vendor"]),
+    ("thinkpad", lambda p: "thinkpad" in p["product"]),
+    ("mt79", lambda p: _has_mod(p, "mt7921e", "mt7925e", "mt7921_common", "mt7925_common", "mt7996e")),
+    ("rtl88", lambda p: any(m.startswith(("rtw88", "rtw89")) for m in p["modules"]) if p["modules"] else None),
+    ("rtl89", lambda p: any(m.startswith("rtw89") for m in p["modules"]) if p["modules"] else None),
+    ("rtl81", lambda p: _has_mod(p, "r8169", "r8125", "r8126")),
+    ("rtx", lambda p: "nvidia" in p["gpus"]),
+    ("gtx", lambda p: "nvidia" in p["gpus"]),
+]
+
+WORD = re.compile(r"[a-z0-9][a-z0-9._+:-]*[a-z0-9+]|[a-z0-9]")
+VERSION_RE = re.compile(r"^(\d+:)?v?\d+(\.\d+)+([-._]?[0-9a-z]+)*$")
+
+
+def tokens(text):
+    text = (text or "").lower().replace("`", " ").replace("*", " ")
+    text = text.replace("secure boot", "secureboot").replace("wi-fi", "wifi")
+    return WORD.findall(text)
+
+
+def version_matches(token, version):
+    t = strip_epoch(token.lstrip("v"))
+    v = strip_epoch(version)
+    return t == v or t == v.split("-")[0]
+
+
+def series(v):
+    m = re.match(r"^v?(?:\d+:)?(\d+)\.(\d+)", v or "")
+    return (m.group(1), m.group(2)) if m else None
+
+
+def mentions_in(toks, pk):
+    """Indexes where package pk appears, followed (within two words) by a version or not."""
+    found = []
+    for i, t in enumerate(toks):
+        if t == pk or t.startswith(pk + "=") or t.startswith(pk + ":"):
+            ver = None
+            if "=" in t:
+                ver = t.split("=", 1)[1]
+            else:
+                for j in range(i + 1, min(i + 3, len(toks))):
+                    if VERSION_RE.match(toks[j]):
+                        ver = toks[j]
+                        break
+            found.append(ver)
+    return found
+
+
+def body_pairs(body, pk):
+    """Versions mentioned right after the package name in the body (`pkg 1.2-3`, `pkg=1.2`)."""
+    vers = []
+    for m in re.finditer(r"(?<![\w-])" + re.escape(pk) + r"[ =`]{1,3}v?((?:\d+:)?\d+(?:\.\d+)+(?:[-._]?[0-9a-z]+)*)",
+                         (body or "").lower()):
+        vers.append(m.group(1))
+    return vers
+
+
+def assess(issue, changes, installed, known_names, profile):
+    """Score how likely an issue bites this machine. changes: name -> {old,new}.
+    Returns None when it doesn't apply."""
+    title = issue.get("title") or ""
+    body = issue.get("body") or ""
+    toks = tokens(title)
+    labels = [l.lower() for l in issue.get("labels", [])]
+    reasons = []
+    points = 0
+    hit = []
+
+    for name, ch in changes.items():
+        if name in STOP_PACKAGES and name not in ("linux",):
+            generic = True
+        else:
+            generic = False
+        vers = mentions_in(toks, name)
+        if not vers:
+            continue
+        if generic and not any(vers):
+            continue
+        if name == "linux" and not any(vers):
+            continue
+        best = 0
+        for v in vers:
+            if v and not version_matches(v, ch["new"]) and series(v) and series(v) == series(ch["new"]) \
+                    and series(ch["new"]) != series(ch.get("old")):
+                best = max(best, 2)
+                reasons.append(("version-series", name, ch["new"]))
+            elif v and version_matches(v, ch["new"]):
+                best = max(best, 3)
+                reasons.append(("version-new", name, ch["new"]))
+            elif v and ch.get("old") and version_matches(v, ch["old"]):
+                best = max(best, 2)
+                reasons.append(("version-current", name, ch["old"]))
+            elif not v:
+                best = max(best, 1)
+                reasons.append(("package", name, ch["new"]))
+        if best == 0:
+            # it names another version: about a release this machine is leaving behind
+            # or never had, unless the body says it still happens on the new one
+            bv = body_pairs(body, name)
+            if any(version_matches(v, ch["new"]) for v in bv):
+                best = 2
+                reasons.append(("version-new", name, ch["new"]))
+            else:
+                return None
+        else:
+            bv = body_pairs(body, name)
+            if best < 3 and any(version_matches(v, ch["new"]) for v in bv):
+                best += 1
+                reasons.append(("body-version", name, ch["new"]))
+        points += best
+        hit.append(name)
+
+    # "4.6.0: ..." and "Omarchy 4.6" name Omarchy's own release
+    om = changes.get("omarchy") or changes.get("omarchy-dev")
+    if om and "omarchy" not in hit and "omarchy-dev" not in hit:
+        for i, t in enumerate(toks[:6]):
+            prerelease = re.search(r"(rc|beta|alpha)\d*$", t) and not re.search(r"(rc|beta|alpha)", om["new"])
+            if VERSION_RE.match(t) and series(t) and not prerelease and \
+                    (i == 0 or toks[i - 1] in ("omarchy", "in", "since", "after", "on")):
+                if series(t) == series(om["new"]):
+                    level = 3 if version_matches(t, om["new"]) else 2 if series(om["new"]) != series(om["old"]) else 1
+                    if version_matches(t, om["old"]):
+                        level = 2
+                        reasons.append(("version-current", "omarchy", om["old"]))
+                    else:
+                        reasons.append(("version-new" if level == 3 else "version-series", "omarchy", om["new"]))
+                    points += level
+                    hit.append("omarchy-dev" if "omarchy-dev" in changes else "omarchy")
+                    break
+    # "kernel 7.3" names the kernel package that changes
+    kern = next((n for n in changes if re.match(r"^linux(-omarchy|-lts|-zen|-hardened)?$", n)), None)
+    if kern and kern not in hit:
+        kch = changes[kern]
+        for i, t in enumerate(toks):
+            if t == "kernel" and i + 1 < len(toks) and series(toks[i + 1]) and series(toks[i + 1]) == series(kch["new"]):
+                points += 2
+                hit.append(kern)
+                reasons.append(("version-series", kern, kch["new"]))
+                break
+
+    if not hit:
+        return None
+
+    # a package named in the title that this machine doesn't have: not about you
+    for t in toks:
+        base = t.split("=")[0]
+        if base in hit or base in STOP_PACKAGES or len(base) < 3:
+            continue
+        if base in known_names and base not in installed and base not in changes:
+            return None
+
+    hw_hits = []
+    for i, t in enumerate(toks):
+        test = HARDWARE.get(t)
+        if test is None and t == "steam" and i + 1 < len(toks) and toks[i + 1] == "deck":
+            test = lambda p: "valve" in p["vendor"]
+        if test is None:
+            for pre, fn in HARDWARE_PREFIX:
+                if t.startswith(pre) and t != pre:
+                    test = fn
+                    break
+        if test is None:
+            continue
+        res = test(profile)
+        if res is False:
+            return None
+        if res:
+            # "framework 16" style model numbers
+            if t == "framework" and i + 1 < len(toks) and toks[i + 1].isdigit():
+                if toks[i + 1] not in profile["product"]:
+                    return None
+            hw_hits.append(t)
+    if "displaylink" in toks and not any(n.startswith("evdi") or "displaylink" in n for n in installed):
+        return None
+
+    if hw_hits:
+        points += 2
+        reasons.append(("hardware", hw_hits[0], ""))
+    if "verified" in labels:
+        points += 2
+        reasons.append(("verified", "", ""))
+    elif "bug" in labels:
+        points += 1
+    if (issue.get("comments") or 0) >= 3:
+        points += 1
+        reasons.append(("discussed", str(issue.get("comments")), ""))
+
+    strong = bool(hw_hits) or "verified" in labels or any(
+        r[0] in ("version-new", "version-current") and r[1] not in ("omarchy", "omarchy-dev") for r in reasons)
+    verdict = "likely" if points >= 5 and strong else "possible" if points >= 3 else None
+    if not verdict:
+        return None
+    # one reason per kind, strongest first
+    order = {"version-new": 0, "version-current": 1, "version-series": 2, "body-version": 3, "package": 4, "hardware": 5,
+             "verified": 6, "discussed": 7}
+    seen, rs = set(), []
+    for r in sorted(reasons, key=lambda r: order.get(r[0], 9)):
+        key = (r[0], r[1])
+        if key in seen or (r[0] == "package" and any(x[0].startswith("version") and x[1] == r[1] for x in reasons)):
+            continue
+        seen.add(key)
+        rs.append({"kind": r[0], "what": r[1], "version": r[2]})
+    return {"number": issue["number"], "title": clip(title, MAX_TITLE), "url": issue["url"],
+            "labels": issue.get("labels", [])[:6], "comments": issue.get("comments", 0),
+            "created": issue.get("created", ""), "state": issue.get("state", "open"),
+            "points": points, "verdict": verdict, "packages": hit[:4], "reasons": rs[:4]}
+
+
+# ----------------------------------------------------------------- GitHub
+
+def http_json(url, cache_key=None):
+    """GET with ETag cache; a 304 costs no rate limit. Returns (doc, from_cache, error)."""
+    cpath = os.path.join(CACHE_DIR, "http-" + hashlib.sha1((cache_key or url).encode()).hexdigest()[:16] + ".json")
+    cached = load_json(cpath, None)
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/vnd.github+json",
+                                               "X-GitHub-Api-Version": "2022-11-28"})
+    if cached and cached.get("etag"):
+        req.add_header("If-None-Match", cached["etag"])
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            raw = r.read(MAX_RESPONSE + 1)
+            if len(raw) > MAX_RESPONSE:
+                return (cached or {}).get("doc"), True, "too-large"
+            doc = json.loads(raw.decode("utf-8", "replace"))
+            save_json(cpath, {"etag": r.headers.get("ETag", ""), "doc": doc, "at": now()})
+            return doc, False, ""
+    except urllib.error.HTTPError as e:
+        if e.code == 304 and cached:
+            return cached.get("doc"), True, ""
+        err = "rate-limited" if e.code in (403, 429) else "http-%d" % e.code
+        return (cached or {}).get("doc"), True, err
+    except (urllib.error.URLError, OSError, ValueError):
+        return (cached or {}).get("doc"), True, "offline"
+
+
+def slim_issue(i):
+    if not isinstance(i, dict) or "pull_request" in i or not isinstance(i.get("number"), int):
+        return None
+    return {"number": i["number"], "title": clip(i.get("title"), MAX_TITLE),
+            "body": clip(i.get("body"), MAX_BODY), "url": "https://github.com/%s/issues/%d" % (REPO, i["number"]),
+            "labels": [clip(l.get("name"), 40) for l in (i.get("labels") or []) if isinstance(l, dict)][:8],
+            "comments": int(i.get("comments") or 0), "created": clip(i.get("created_at"), 25),
+            "updated": clip(i.get("updated_at"), 25), "state": i.get("state", "open")}
+
+
+def fetch_issues(names):
+    """The newest open issues plus a title search for the notable packages that change."""
+    if FAKE_ISSUES:
+        return load_json(FAKE_ISSUES, []), ""
+    issues, err = {}, ""
+    for page in (1, 2, 3):
+        doc, _, e = http_json("%s/repos/%s/issues?state=open&sort=created&direction=desc&per_page=100&page=%d"
+                              % (API, REPO, page))
+        err = err or e
+        for raw in doc or []:
+            s = slim_issue(raw)
+            if s:
+                issues[s["number"]] = s
+    focus = [n for n in names if n not in ("omarchy", "omarchy-dev") and n not in STOP_PACKAGES and len(n) > 2]
+    focus.sort(key=lambda n: (not is_notable(n), -len(n)))
+    for k in range(0, min(len(focus), 30), 5):
+        q = " OR ".join(focus[k:k + 5])
+        url = "%s/search/issues?q=%s&sort=created&order=desc&per_page=50" % (
+            API, urllib.request.quote("repo:%s is:issue is:open in:title %s" % (REPO, q)))
+        doc, _, e = http_json(url)
+        err = err or e
+        for raw in (doc or {}).get("items", []) if isinstance(doc, dict) else []:
+            s = slim_issue(raw)
+            if s:
+                issues[s["number"]] = s
+    return list(issues.values()), err
+
+
+def cmd_radar():
+    pend = load_json(os.path.join(CACHE_DIR, "pending.json"), None)
+    if not pend:
+        res = pending()
+        pend = {"packages": res["packages"], "ok": res["ok"]}
+    changes = {p["name"]: {"old": p["old"], "new": p["new"]} for p in pend.get("packages", [])}
+    installed = installed_packages()
+    known = sync_names() | set(installed)
+    profile = machine_profile()
+    issues, err = fetch_issues(list(changes)) if changes else ([], "")
+    found = []
+    for i in issues:
+        a = assess(i, changes, installed, known, profile)
+        if a:
+            found.append(a)
+    found.sort(key=lambda a: (-a["points"], a["created"]), reverse=False)
+    found.sort(key=lambda a: -a["points"])
+    doc = {"ok": not err or bool(issues), "error": err, "scanned": len(issues), "issues": found[:8],
+           "likely": sum(1 for a in found if a["verdict"] == "likely"), "checked": iso(now()),
+           "machine": machine_summary(profile)}
+    save_json(os.path.join(CACHE_DIR, "radar.json"), doc)
+    out(doc)
+
+
+def machine_summary(p):
+    bits = []
+    if p["vendor"]:
+        bits.append(p["vendor"].split()[0].capitalize())
+    bits += [g.upper() if g in ("amd",) else g.capitalize() for g in p["gpus"] if g in ("nvidia", "amd", "intel", "apple")]
+    return bits[:4]
+
+
+# ----------------------------------------------------------------- health
+
+CRASH_WATCH = ("hyprland", "quickshell", "qs", "pipewire", "wireplumber", "networkmanager", "bluetoothd",
+               "xdg-desktop-portal-hyprland", "xdg-desktop-portal", "hypridle", "hyprlock", "walker", "mako",
+               "uwsm", "iwd")
+
+
+def own_checks(have_rollcall):
+    checks = []
+
+    code, so, _ = run(["systemctl", "--user", "--failed", "--no-legend", "--plain"], timeout=10)
+    if code in (127, 124):
+        checks.append({"id": "user-services", "result": "skip", "detail": "systemd user manager not reachable"})
+    else:
+        units = [l.split()[0] for l in so.splitlines() if l.strip()]
+        checks.append({"id": "user-services", "result": "fail" if units else "pass",
+                       "detail": ", ".join(units[:4]) if units else "no user service has failed"})
+
+    code, so, _ = run(["hyprctl", "configerrors"], timeout=5)
+    if code != 0:
+        checks.append({"id": "hyprland-config", "result": "skip", "detail": "Hyprland not reachable"})
+    else:
+        errs = [l for l in so.splitlines() if l.strip() and "no errors" not in l.lower()]
+        checks.append({"id": "hyprland-config", "result": "fail" if errs else "pass",
+                       "detail": clip(errs[0], 160) if errs else "no configuration errors"})
+
+    code, so, _ = run(["coredumpctl", "list", "--since=-2h", "--no-legend", "--no-pager", "-q", "--json=short"],
+                      timeout=10)
+    if code == 127:
+        checks.append({"id": "crashes", "result": "skip", "detail": "coredumpctl missing"})
+    else:
+        names = []
+        try:
+            for c in json.loads(so or "[]"):
+                exe = os.path.basename(str(c.get("exe") or "")).lower()
+                if exe in CRASH_WATCH:
+                    names.append(exe)
+        except ValueError:
+            pass
+        names = sorted(set(names))
+        checks.append({"id": "crashes", "result": "fail" if names else "pass",
+                       "detail": ", ".join(names) if names else "no desktop process crashed in the last two hours"})
+
+    if not have_rollcall:
+        code, so, _ = run(["systemctl", "--failed", "--no-legend", "--plain"], timeout=10)
+        units = [l.split()[0] for l in so.splitlines() if l.strip()] if code == 0 else []
+        checks.append({"id": "services", "result": "skip" if code != 0 else "fail" if units else "pass",
+                       "detail": ", ".join(units[:4]) if units else "no system service has failed"})
+        code, so, _ = run(["pactl", "-f", "json", "list", "sinks"], timeout=5)
+        if code != 0:
+            checks.append({"id": "audio-output", "result": "fail" if code == 1 else "skip",
+                           "detail": "PipeWire did not answer"})
+        else:
+            try:
+                sinks = [s for s in json.loads(so) if "null" not in str(s.get("name", "")).lower()]
+            except ValueError:
+                sinks = []
+            checks.append({"id": "audio-output", "result": "pass" if sinks else "fail",
+                           "detail": "%d output(s)" % len(sinks) if sinks else "no audio output reaches PipeWire"})
+        bt = ROOT + "/sys/class/bluetooth"
+        if os.path.isdir(bt) and os.listdir(bt):
+            code, so, _ = run(["systemctl", "is-active", "bluetooth"], timeout=5)
+            checks.append({"id": "bluetooth", "result": "pass" if so.strip() == "active" else "fail",
+                           "detail": "bluetooth service " + (so.strip() or "unknown")})
+        code, so, _ = run(["nmcli", "-t", "-f", "TYPE,STATE", "device"], timeout=5)
+        if code == 0 and "wifi:" in so:
+            bad = "wifi:unavailable" in so
+            checks.append({"id": "wifi", "result": "fail" if bad else "pass",
+                           "detail": "Wi-Fi adapter unavailable" if bad else "Wi-Fi adapter available"})
+    return checks
+
+
+def health():
+    rc_path = os.environ.get("UG_ROLLCALL") or "omarchy-rollcall"
+    code, so, _ = run([rc_path, "--json"], timeout=60)
+    checks, machine, meta = [], {}, {}
+    have = False
+    if code != 127 and so.strip().startswith("{"):
+        try:
+            doc = json.loads(so)
+            for c in doc.get("checks", []):
+                if isinstance(c, dict) and c.get("id") and c.get("result") in ("pass", "fail", "skip"):
+                    checks.append({"id": clip(c["id"], 32), "result": c["result"], "detail": clip(c.get("detail"), 200)})
+            machine = doc.get("machine") or {}
+            meta = {"omarchy": clip(doc.get("omarchy"), 40), "kernel": clip(doc.get("kernel"), 60),
+                    "channel": clip(doc.get("channel"), 20)}
+            have = bool(checks)
+        except ValueError:
+            pass
+    checks += own_checks(have)
+    if not meta:
+        code, so, _ = run(["omarchy-version"], timeout=5)
+        meta = {"omarchy": so.strip()[:40], "kernel": os.uname().release, "channel": ""}
+    return {"checks": checks, "machine": machine, "meta": meta, "rollcall": have, "at": now(),
+            "boot": read("/proc/sys/kernel/random/boot_id") or ""}
+
+
+def cmd_check():
+    out(health())
+
+
+def recheck(ids):
+    """Run only these checks again."""
+    rc_ids = [i for i in ids if i not in ("user-services", "hyprland-config", "crashes")]
+    res = {}
+    if rc_ids:
+        rc_path = os.environ.get("UG_ROLLCALL") or "omarchy-rollcall"
+        code, so, _ = run([rc_path, "--json"] + rc_ids, timeout=60)
+        try:
+            for c in json.loads(so).get("checks", []):
+                res[c["id"]] = c["result"]
+        except (ValueError, AttributeError):
+            pass
+    if len(res) < len(ids):
+        h = health()
+        for c in h["checks"]:
+            res.setdefault(c["id"], c["result"])
+    return res
+
+
+# ----------------------------------------------------------------- pacman log
+
+LOG_LINE = re.compile(r"^\[([^\]]+)\] \[(ALPM|PACMAN)\] (.*)$")
+
+
+def parse_ts(s):
+    s = s.strip()
+    for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%d %H:%M"):
+        try:
+            d = _dt.datetime.strptime(s, fmt)
+            if d.tzinfo is None:
+                d = d.astimezone()
+            return d.timestamp()
+        except ValueError:
+            continue
+    return None
+
+
+def upgrades_since(since, until=None):
+    """Package changes recorded in pacman.log after `since`, grouped in one session."""
+    try:
+        size = os.path.getsize(PACMAN_LOG)
+        with open(PACMAN_LOG, encoding="utf-8", errors="replace") as f:
+            if size > 6 * 1024 * 1024:
+                f.seek(size - 6 * 1024 * 1024)
+                f.readline()
+            lines = f.readlines()
+    except OSError:
+        return None
+    changes, first, last, full = {}, None, None, False
+    for line in lines:
+        m = LOG_LINE.match(line.rstrip("\n"))
+        if not m:
+            continue
+        ts = parse_ts(m.group(1))
+        if ts is None or ts <= since or (until and ts > until):
+            continue
+        msg = m.group(3)
+        if m.group(2) == "PACMAN" and re.search(r"Running '.*pacman.*-S\w*u", msg):
+            full = True
+        mm = re.match(r"^(upgraded|downgraded) (\S+) \((\S+) -> (\S+)\)", msg)
+        if mm:
+            name = mm.group(2)
+            old = changes.get(name, {}).get("old", mm.group(3))
+            changes[name] = {"name": name, "old": old, "new": mm.group(4), "how": mm.group(1)}
+        else:
+            mm = re.match(r"^installed (\S+) \((\S+)\)", msg)
+            if mm:
+                changes[mm.group(1)] = {"name": mm.group(1), "old": "", "new": mm.group(2), "how": "installed"}
+            mm = re.match(r"^removed (\S+) \((\S+)\)", msg)
+            if mm:
+                changes[mm.group(1)] = {"name": mm.group(1), "old": mm.group(2), "new": "", "how": "removed"}
+        if msg.startswith(("upgraded", "downgraded", "installed", "removed")):
+            first = first or ts
+            last = ts
+    if not changes:
+        return None
+    pk = sorted(changes.values(), key=lambda p: (not is_notable(p["name"]), p["name"]))
+    return {"start": first, "end": last, "full": full, "packages": pk}
+
+
+# ----------------------------------------------------------------- watch
+
+def state_path():
+    return os.path.join(STATE_DIR, "state.json")
+
+
+def empty_state():
+    return {"version": 1, "baseline": None, "updates": [], "open": [], "watched": [], "suspect": []}
+
+
+def checks_map(h):
+    return {c["id"]: c for c in h["checks"]}
+
+
+def summarize_versions(pk, names):
+    for p in pk:
+        if p["name"] in names:
+            return {"name": p["name"], "old": p.get("old", ""), "new": p.get("new", "")}
+    return None
+
+
+def kernel_pending_reboot():
+    rel = os.uname().release
+    path = "/usr/lib/modules/%s/modules.builtin" % rel
+    return not os.path.exists(path)
+
+
+def take_baseline(state, h):
+    state["baseline"] = {"at": h["at"], "boot": h["boot"], "meta": h["meta"],
+                         "checks": {c["id"]: {"result": c["result"], "detail": c["detail"]} for c in h["checks"]}}
+
+
+def evaluate(state, before, h, record):
+    """Fill record's regressions/fixes from before -> h, confirming each regression once."""
+    after = checks_map(h)
+    cand = [cid for cid, b in before.items() if b["result"] == "pass" and after.get(cid, {}).get("result") == "fail"]
+    confirmed = []
+    if cand:
+        if CONFIRM_DELAY > 0:
+            time.sleep(CONFIRM_DELAY)
+        again = recheck(cand)
+        confirmed = [c for c in cand if again.get(c) == "fail"]
+    fixed = [cid for cid, b in before.items() if b["result"] == "fail" and after.get(cid, {}).get("result") == "pass"]
+    record["after"] = {cid: {"result": c["result"], "detail": c["detail"]} for cid, c in after.items()}
+    record["regressions"] = [{"id": c, "detail": after[c]["detail"], "before": before[c]["detail"]} for c in confirmed]
+    record["fixed"] = fixed
+    record["checked_boot"] = h["boot"]
+    record["checked_at"] = h["at"]
+    return confirmed
+
+
+def watch(force_baseline=False):
+    state = load_json(state_path(), None) or empty_state()
+    h = health()
+    base = state.get("baseline")
+    if force_baseline or not base:
+        take_baseline(state, h)
+        state["suspect"] = []
+        for o in state.get("open", []):
+            if base and o["id"] in base.get("checks", {}):
+                state["baseline"]["checks"][o["id"]] = base["checks"][o["id"]]
+        save_json(state_path(), state)
+        return state, h, "baseline"
+
+    ups = upgrades_since(base["at"])
+    action = "steady"
+    if ups:
+        pk = ups["packages"]
+        rec = {"id": hashlib.sha1(("%s" % ups["end"]).encode()).hexdigest()[:10],
+               "start": ups["start"], "end": ups["end"], "count": len(pk), "packages": pk[:300],
+               "omarchy": summarize_versions(pk, ("omarchy", "omarchy-dev")),
+               "kernel": next((
+                   {"name": p["name"], "old": p["old"], "new": p["new"]} for p in pk
+                   if re.match(r"^linux(-omarchy|-lts|-zen|-hardened)?$", p["name"])), None),
+               "before": base["checks"], "baseline_at": base["at"], "before_meta": base.get("meta", {}),
+               "after_meta": h["meta"], "reboot_pending": kernel_pending_reboot(), "boot": h["boot"]}
+        confirmed = evaluate(state, base["checks"], h, rec)
+        state["updates"] = ([rec] + [u for u in state.get("updates", []) if u.get("id") != rec["id"]])[:20]
+        for c in confirmed:
+            state["open"] = [o for o in state.get("open", []) if o["id"] != c]
+            state["open"].append({"id": c, "update": rec["id"], "since": h["at"], "detail": rec["after"][c]["detail"]})
+        # the baseline moves on, but a regression keeps its last good value so it stays visible
+        take_baseline(state, h)
+        for c in confirmed:
+            state["baseline"]["checks"][c] = base["checks"][c]
+        action = "update"
+    else:
+        last = state["updates"][0] if state.get("updates") else None
+        # first look after a reboot that an update asked for: judge the update again
+        if last and last.get("reboot_pending") and last.get("checked_boot") != h["boot"]:
+            confirmed = evaluate(state, last["before"], h, last)
+            last["reboot_pending"] = kernel_pending_reboot()
+            state["open"] = [o for o in state.get("open", []) if o.get("update") != last["id"]]
+            for c in confirmed:
+                state["open"].append({"id": c, "update": last["id"], "since": h["at"],
+                                      "detail": last["after"][c]["detail"]})
+            take_baseline(state, h)
+            for c in confirmed:
+                state["baseline"]["checks"][c] = last["before"][c]
+            action = "rebooted"
+        else:
+            cur = checks_map(h)
+            # regressions that pass again are resolved
+            still = []
+            for o in state.get("open", []):
+                if cur.get(o["id"], {}).get("result") == "pass":
+                    for u in state.get("updates", []):
+                        if u["id"] == o["update"]:
+                            u.setdefault("resolved", []).append(o["id"])
+                else:
+                    still.append(o)
+            state["open"] = still
+            # a check failing without an update is not the update's fault; it only
+            # becomes the baseline once it fails twice in a row (not a blip)
+            suspect = set(state.get("suspect", []))
+            newbase = {}
+            for cid, c in cur.items():
+                prev = base["checks"].get(cid)
+                if c["result"] == "fail" and prev and prev["result"] == "pass" and cid not in suspect \
+                        and not any(o["id"] == cid for o in still):
+                    suspect.add(cid)
+                    newbase[cid] = prev
+                elif any(o["id"] == cid for o in still):
+                    newbase[cid] = prev or {"result": "pass", "detail": ""}
+                else:
+                    suspect.discard(cid)
+                    newbase[cid] = {"result": c["result"], "detail": c["detail"]}
+            state["suspect"] = sorted(suspect)
+            state["baseline"] = {"at": h["at"], "boot": h["boot"], "meta": h["meta"], "checks": newbase}
+    save_json(state_path(), state)
+    return state, h, action
+
+
+def public_state(state, h=None, action=""):
+    ups = state.get("updates", [])[:8]
+    slim = []
+    for u in ups:
+        slim.append({k: u.get(k) for k in ("id", "start", "end", "count", "omarchy", "kernel", "regressions",
+                                            "fixed", "resolved", "reboot_pending", "after_meta", "before_meta")})
+        slim[-1]["notable"] = [p for p in u.get("packages", []) if is_notable(p["name"])][:10]
+        slim[-1]["after"] = u.get("after", {})
+    return {"action": action, "baseline_at": (state.get("baseline") or {}).get("at"),
+            "health": h["checks"] if h else [{"id": k, **v} for k, v in
+                                               ((state.get("baseline") or {}).get("checks") or {}).items()],
+            "rollcall": h["rollcall"] if h else None,
+            "updates": slim, "open": state.get("open", []), "watched": state.get("watched", []),
+            "meta": h["meta"] if h else (state.get("baseline") or {}).get("meta", {})}
+
+
+def cmd_watch():
+    state, h, action = watch()
+    doc = public_state(state, h, action)
+    doc["related"] = related_issues(state) if state.get("open") else []
+    out(doc)
+
+
+def cmd_baseline():
+    state, h, action = watch(force_baseline=True)
+    out(public_state(state, h, action))
+
+
+def cmd_state():
+    state = load_json(state_path(), None) or empty_state()
+    out(public_state(state))
+
+
+CHECK_WORDS = {
+    "wifi": ["wifi", "wireless", "networkmanager", "iwd", "wlan"],
+    "bluetooth": ["bluetooth", "bluez", "bluetoothd"],
+    "audio-output": ["audio", "sound", "speaker", "speakers", "pipewire", "wireplumber", "headphones", "sof"],
+    "audio-input": ["microphone", "mic", "audio", "pipewire", "wireplumber", "sof"],
+    "panel": ["display", "screen", "panel", "monitor", "edp", "black"],
+    "backlight": ["brightness", "backlight"],
+    "touchpad": ["touchpad", "trackpad"],
+    "graphics": ["gpu", "rendering", "llvmpipe", "software", "mesa", "vulkan", "nvidia", "amdgpu", "i915"],
+    "battery": ["battery", "upower"],
+    "services": ["service", "failed", "systemd"],
+    "user-services": ["service", "failed", "systemd"],
+    "hyprland-config": ["hyprland", "config", "configerrors"],
+    "crashes": ["crash", "crashes", "sigsegv", "sigabrt", "segfault", "coredump"],
+}
+
+
+def related_issues(state):
+    """Open issues that describe the same breakage after the same update."""
+    if not state.get("open") or not state.get("updates"):
+        return []
+    last = state["updates"][0]
+    changed = {p["name"]: {"old": p.get("old", ""), "new": p.get("new", "")} for p in last.get("packages", [])
+               if p.get("new")}
+    words = set()
+    for o in state["open"]:
+        words.update(CHECK_WORDS.get(o["id"], []))
+        words.update(w for w in tokens(o.get("detail", "")) if len(w) > 3 and not VERSION_RE.match(w))
+    installed = installed_packages()
+    known = sync_names() | set(installed)
+    profile = machine_profile()
+    issues, _ = fetch_issues(list(changed))
+    res = []
+    for i in issues:
+        t = set(tokens(i.get("title", "")))
+        if not t & words:
+            continue
+        a = assess(i, changed, installed, known, profile)
+        if a:
+            a["points"] += 2
+            res.append(a)
+        elif t & {"after", "update", "upgrade", "since", "broke", "broken", "regression"} and \
+                (i.get("created") or "") >= iso(last["start"] - 86400)[:10]:
+            res.append({"number": i["number"], "title": i["title"], "url": i["url"], "labels": i.get("labels", []),
+                        "comments": i.get("comments", 0), "created": i.get("created", ""), "points": 2,
+                        "verdict": "possible", "packages": [], "reasons": [{"kind": "symptom", "what": "", "version": ""}]})
+    res.sort(key=lambda a: -a["points"])
+    return res[:4]
+
+
+# ----------------------------------------------------------------- report
+
+def cmd_report(rid):
+    state = load_json(state_path(), None) or empty_state()
+    rec = next((u for u in state.get("updates", []) if u["id"] == rid), None)
+    if not rec:
+        out({"ok": False, "error": "unknown-update"})
+        return
+    h = health()
+    m = h.get("machine") or {}
+    lines = ["## What happened", ""]
+    om = rec.get("omarchy")
+    when = _dt.datetime.fromtimestamp(rec["end"]).strftime("%Y-%m-%d")
+    if om:
+        lines.append("After `omarchy update` on %s moved this machine from Omarchy `%s` to `%s` (%d packages):"
+                     % (when, om["old"], om["new"], rec["count"]))
+    else:
+        lines.append("After the update on %s (%d packages):" % (when, rec["count"]))
+    lines.append("")
+    regs = rec.get("regressions") or []
+    if regs:
+        for r in regs:
+            lines.append("- **%s** stopped working: %s (before: %s)" % (r["id"], r["detail"], r["before"]))
+    else:
+        lines.append("- (describe what broke)")
+    lines += ["", "## System", ""]
+    mach = " ".join(str(m.get(k) or "") for k in ("vendor", "product", "version")).strip()
+    if mach:
+        lines.append("- Machine: " + clip(mach, 120))
+    if m.get("cpu"):
+        lines.append("- CPU: " + clip(m.get("cpu"), 120))
+    if m.get("gpus"):
+        lines.append("- GPU: " + clip(", ".join(m.get("gpus")), 200))
+    meta = h["meta"]
+    lines.append("- Omarchy: %s %s" % (meta.get("omarchy", ""), ("(%s)" % meta["channel"]) if meta.get("channel") else ""))
+    lines.append("- Kernel: " + meta.get("kernel", ""))
+    if rec.get("kernel"):
+        k = rec["kernel"]
+        lines.append("- Kernel package: `%s` %s -> %s" % (k["name"], k["old"], k["new"]))
+    notable = [p for p in rec.get("packages", []) if is_notable(p["name"])][:15]
+    if notable:
+        lines += ["", "## Notable package changes", ""]
+        for p in notable:
+            lines.append("- `%s` %s -> %s" % (p["name"], p.get("old") or "(new)", p.get("new") or "(removed)"))
+    lines += ["", "## Health checks before and after", "", "| Check | Before | After |", "|---|---|---|"]
+    for cid in sorted(set(rec.get("before", {})) | set(rec.get("after", {}))):
+        b = rec.get("before", {}).get(cid, {}).get("result", "-")
+        a = rec.get("after", {}).get(cid, {}).get("result", "-")
+        lines.append("| %s | %s | %s |" % (cid, b, a))
+    lines += ["", "_Report prepared by Update Guard; no hostname, username, network names or serials included._"]
+    body = redact("\n".join(lines))
+    title = "After update to %s: %s" % (om["new"] if om else "latest", ", ".join(r["id"] for r in regs) or "regression")
+    out({"ok": True, "title": clip(title, 120), "body": body,
+         "url": "https://github.com/%s/issues/new?title=%s&body=%s" % (
+             REPO, urllib.request.quote(clip(title, 120)), urllib.request.quote(body[:6000]))})
+
+
+def redact(text):
+    user = os.environ.get("USER") or os.path.basename(HOME)
+    host = os.uname().nodename
+    for secret in {user, host}:
+        if secret and len(secret) >= 3:
+            text = re.sub(re.escape(secret), "<redacted>", text, flags=re.I)
+    text = re.sub(r"\b([0-9a-f]{2}:){5}[0-9a-f]{2}\b", "<mac>", text, flags=re.I)
+    return text
+
+
+# ----------------------------------------------------------------- watched issues
+
+def cmd_watch_issue(n, on):
+    state = load_json(state_path(), None) or empty_state()
+    w = [x for x in state.get("watched", []) if x.get("number") != n]
+    if on:
+        radar = load_json(os.path.join(CACHE_DIR, "radar.json"), {})
+        title = next((i["title"] for i in radar.get("issues", []) if i["number"] == n), "")
+        w.append({"number": n, "title": title, "state": "open", "since": now()})
+    state["watched"] = w[-10:]
+    save_json(state_path(), state)
+    out({"ok": True, "watched": state["watched"]})
+
+
+def cmd_poll_watched():
+    """Check watched issues; report the ones that were closed since last time."""
+    state = load_json(state_path(), None) or empty_state()
+    closed = []
+    for w in state.get("watched", []):
+        if w.get("state") != "open":
+            continue
+        if FAKE_ISSUES:
+            doc = next((i for i in load_json(FAKE_ISSUES, []) if i.get("number") == w["number"]), None)
+        else:
+            doc, _, _ = http_json("%s/repos/%s/issues/%d" % (API, REPO, w["number"]))
+        if isinstance(doc, dict) and doc.get("state") == "closed":
+            w["state"] = "closed"
+            w["closed"] = clip(doc.get("closed_at") or "", 25)
+            closed.append({"number": w["number"], "title": clip(doc.get("title") or w.get("title"), MAX_TITLE)})
+    save_json(state_path(), state)
+    out({"ok": True, "closed": closed, "watched": state.get("watched", [])})
+
+
+# ----------------------------------------------------------------- selftest
+
+def selftest():
+    prof = {"vendor": "lenovo", "product": "thinkpad x1 carbon", "laptop": True, "cpu": "intel", "arch": "x86_64",
+            "gpus": ["intel"], "modules": {"i915", "iwlwifi"}, "secure_boot": True, "virt": "none", "luks": True}
+    ch = {"hyprland": {"old": "0.56.2-1", "new": "0.57.2-1"}, "linux-omarchy": {"old": "7.2.15-4", "new": "1:7.3.6-11"}}
+    inst = {"hyprland": "0.56.2-1", "linux-omarchy": "7.2.15-4"}
+    known = {"hyprland", "linux-omarchy", "evdi-dkms", "omarchy-hyprland-titlebars"}
+    a = assess({"number": 1, "title": "linux-omarchy 1:7.3.6-11: lockdown blocks evdi-dkms", "url": "u", "labels": []},
+               ch, inst, known, prof)
+    assert a is None, a
+    b = assess({"number": 2, "title": "Hyprland 0.57.2 freezes on ThinkPad after resume", "url": "u",
+                "labels": ["bug", "verified"], "comments": 4}, ch, inst, known, prof)
+    assert b and b["verdict"] == "likely", b
+    c = assess({"number": 3, "title": "Hyprland 0.57.2 black screen on NVIDIA", "url": "u", "labels": ["bug"]},
+               ch, inst, known, prof)
+    assert c is None, c
+    out({"ok": True})
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else ""
+    try:
+        if cmd == "pending":
+            cmd_pending()
+        elif cmd == "radar":
+            cmd_radar()
+        elif cmd == "check":
+            cmd_check()
+        elif cmd == "watch":
+            cmd_watch()
+        elif cmd == "baseline":
+            cmd_baseline()
+        elif cmd == "state":
+            cmd_state()
+        elif cmd == "report" and len(argv) > 2:
+            cmd_report(argv[2])
+        elif cmd in ("watch-issue", "unwatch-issue") and len(argv) > 2 and argv[2].isdigit():
+            cmd_watch_issue(int(argv[2]), cmd == "watch-issue")
+        elif cmd == "poll-watched":
+            cmd_poll_watched()
+        elif cmd == "selftest":
+            selftest()
+        elif cmd == "version":
+            out({"version": VERSION})
+        else:
+            sys.stderr.write(__doc__)
+            return 2
+    except Exception as e:  # always answer with JSON the panel can show
+        out({"ok": False, "error": "internal", "detail": clip(repr(e), 200)})
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

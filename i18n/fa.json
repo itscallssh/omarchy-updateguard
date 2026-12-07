@@ -1,0 +1,91 @@
+{
+  "title": "نگهبان آپدیت",
+  "hero.calm": "همه‌چیز سالمه",
+  "hero.ready": "آپدیت آماده‌ست، مشکل شناخته‌شده‌ای نداره",
+  "hero.caution": {
+    "other": "آپدیت آماده‌ست، %1 مشکل شناخته‌شده ممکنه به تو بخوره"
+  },
+  "hero.broken": {
+    "one": "بعد از آپدیت یه چیزی از کار افتاد",
+    "other": "بعد از آپدیت %1 چیز از کار افتاد"
+  },
+  "hero.checking": "دارم سیستم رو چک می‌کنم",
+  "hero.brokenSub": "قبل از ⁦Omarchy %1 → %2⁩ در %3 کار می‌کرد",
+  "hero.brokenSubNoVer": "قبل از آپدیت %1 کار می‌کرد",
+  "sub.omarchy": "⁦Omarchy %1 → %2⁩",
+  "sub.packages": {
+    "other": "%1 بسته"
+  },
+  "sub.reboot": "بعدش ریستارت",
+  "sub.passed": {
+    "other": "%1 چک سالم"
+  },
+  "sub.checkedAt": "چک ساعت %1",
+  "sub.offline": "آفلاینی، نشد آپدیت رو چک کنم",
+  "broken.header": "چی از کار افتاد",
+  "broken.others": "بقیه هم همین رو گزارش کردن",
+  "broken.report": "گزارش در GitHub",
+  "broken.copy": "کپی گزارش",
+  "broken.copied": "کپی شد",
+  "broken.rollback": "برگشت",
+  "rollback.explain": "سیستم رو به اسنپ‌شاتی که Omarchy قبل از آپدیت گرفت برمی‌گردونه. تو فهرست، اونی رو با برچسب %1 از %2 انتخاب کن. به پوشه‌ی home دست نمی‌خوره.",
+  "rollback.explainNoVer": "سیستم رو به اسنپ‌شاتی که Omarchy قبل از آپدیت گرفت برمی‌گردونه. به پوشه‌ی home دست نمی‌خوره.",
+  "rollback.go": "انتخاب اسنپ‌شات",
+  "radar.header": "مشکل‌های شناخته‌شده‌ی این آپدیت",
+  "radar.checking": "دارم issueهای باز GitHub رو می‌خونم…",
+  "radar.none": {
+    "other": "هیچ issue بازی با سیستم و این نسخه‌ها جور نیست (%1 چک شد)."
+  },
+  "radar.unreachable": "به GitHub وصل نشدم که مشکل‌های شناخته‌شده رو چک کنم.",
+  "radar.off": "چک مشکل‌های شناخته‌شده تو تنظیمات خاموشه.",
+  "radar.hint": "برای خوندن کلیک کن. زنگوله وقتی درست شد خبرت می‌کنه.",
+  "changes.header": "چی عوض می‌شه",
+  "changes.more": {
+    "other": "و %1 بسته‌ی دیگه"
+  },
+  "action.update": "الان آپدیت کن",
+  "action.starting": "داره شروع می‌شه…",
+  "action.whatsNew": "چی جدیده",
+  "health.header": "سلامت",
+  "history.header": "آپدیت‌های اخیر",
+  "history.omarchy": "⁦Omarchy %1 → %2⁩",
+  "history.healthy": "%1، همه‌چیز کار کرد",
+  "history.broke": "از کار افتاد: %1",
+  "history.recovered": "%1 خراب شد، دوباره کار می‌کنه",
+  "history.awaitReboot": "بعد از ریستارت دوباره چک می‌شه",
+  "issue.comments": {
+    "other": "%1 نظر"
+  },
+  "reason.versionNew": "به %1 %2 می‌رسی",
+  "reason.series": "درباره‌ی %1 %2",
+  "reason.current": "%1 %2 فعلی تو",
+  "reason.package": "درباره‌ی %1",
+  "reason.hardware": "با %1 تو جوره",
+  "reason.verified": "تأییدشده",
+  "tooltip.calm": "نگهبان آپدیت: همه‌چیز سالمه",
+  "tooltip.ready": "آپدیت آماده‌ست، برای بررسی کلیک کن",
+  "tooltip.caution": {
+    "other": "آپدیت آماده‌ست، %1 مشکل شناخته‌شده ممکنه به تو بخوره"
+  },
+  "tooltip.broken": {
+    "one": "بعد از آپدیت یه چیزی از کار افتاد",
+    "other": "بعد از آپدیت %1 چیز از کار افتاد"
+  },
+  "notify.broken.title": "آپدیت یه چیزی رو خراب کرد",
+  "notify.broken.body": "%1 بعد از آپدیت از کار افتاد. برای راه‌حل کلیک کن.",
+  "notify.fixed.title": "یه issue که دنبالش بودی بسته شد",
+  "notify.fixed.body": "%1 %2",
+  "check.wifi": "وای‌فای",
+  "check.bluetooth": "بلوتوث",
+  "check.audio-output": "بلندگو",
+  "check.audio-input": "میکروفون",
+  "check.panel": "صفحه‌نمایش داخلی",
+  "check.backlight": "روشنایی",
+  "check.touchpad": "تاچ‌پد",
+  "check.graphics": "گرافیک",
+  "check.battery": "باتری",
+  "check.services": "سرویس‌های سیستم",
+  "check.user-services": "سرویس‌های تو",
+  "check.hyprland-config": "کانفیگ Hyprland",
+  "check.crashes": "بدون کرش"
+}

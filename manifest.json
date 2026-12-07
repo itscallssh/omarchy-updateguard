@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.itscallssh.updateguard",
+  "name": "Update Guard",
+  "version": "1.0.0",
+  "author": "itscallssh",
+  "license": "MIT",
+  "description": "Update with confidence. Before an update, Update Guard shows what it changes and which open Omarchy issues match your hardware and the exact versions you'd get. After it, it runs the same health checks as before (Wi-Fi, Bluetooth, audio, graphics, services, Hyprland config, crashes), confirms anything that stopped working, and helps you report it with a redacted report or roll back to the snapshot Omarchy took. Read-only: it never runs sudo or changes packages by itself.",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "keepLoaded": true,
+  "omarchy": {
+    "clonedFrom": "omarchy.system-update"
+  },
+  "barWidget": {
+    "displayName": "Update Guard",
+    "description": "A shield that turns into an update sign when one is ready, amber when a known issue matches your machine, and red when something broke after an update. Click for details; right-click to check again.",
+    "category": "System",
+    "aliases": [
+      "update",
+      "updates",
+      "health"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "alwaysShow": true,
+      "issueRadar": true,
+      "notify": true,
+      "checkHours": 6
+    },
+    "schema": [
+      {
+        "key": "alwaysShow",
+        "type": "boolean",
+        "label": "Always show the shield",
+        "defaultValue": true,
+        "description": "Off shows it only when an update is ready or something needs your attention, like Omarchy's own update icon."
+      },
+      {
+        "key": "issueRadar",
+        "type": "boolean",
+        "label": "Check known issues before an update",
+        "defaultValue": true,
+        "description": "When an update is ready, read the open issues on github.com/omacom/omarchy (public, no sign-in) and match them against your hardware and the versions you'd get. Nothing about your machine is sent."
+      },
+      {
+        "key": "notify",
+        "type": "boolean",
+        "label": "Notify me",
+        "defaultValue": true,
+        "description": "A notification when something stopped working after an update, and when an issue you watch is closed."
+      },
+      {
+        "key": "checkHours",
+        "type": "integer",
+        "label": "Check every (hours)",
+        "min": 1,
+        "max": 48,
+        "step": 1,
+        "defaultValue": 6,
+        "description": "How often to look for updates and run the health checks."
+      }
+    ]
+  }
+}
