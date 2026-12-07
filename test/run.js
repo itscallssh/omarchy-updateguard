@@ -8,6 +8,8 @@ const steps = [
   ["node", [path.join(here, "i18n.test.js")]],
   ["python3", [path.join(here, "watch.test.py")]],
   ["python3", [path.join(here, "radar.test.py")]],
+  ["python3", [path.join(here, "v2.test.py")]],
+  ["python3", [path.join(here, "doctor.test.py")]],
   ["python3", [path.join(here, "..", "guard"), "selftest"]],
 ]
 let failed = 0

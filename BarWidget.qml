@@ -3,9 +3,10 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 
-// A shield in the bar. Calm when everything checks out; turns into an update
-// sign when one is ready, amber when a known issue matches your machine, and
-// red when something stopped working after an update. Click for the details.
+// A shield in the bar: calm when everything checks out; an update sign when
+// one is ready; amber when it's better to wait or risky; turning while it
+// works; red when something stopped working after an update. The tooltip
+// gives the verdict. Click for the panel; right-click to check again.
 // `omarchy-shell shell toggle io.github.itscallssh.updateguard` opens it from a key.
 BarWidget {
   id: root
@@ -25,24 +26,39 @@ BarWidget {
   onPanelOpenChanged: {
     if (!service) return
     service.panelOpen = panelOpen
-    // opening looks again if the last look is more than ten minutes old
-    if (panelOpen && Date.now() - service.checkedAt > 600000) service.refresh()
+    if (panelOpen) {
+      // a view asked for by a notification wins over the default one
+      if (service.requestedView) { view.openView(service.requestedView); service.requestedView = "" }
+      else view.resetView()
+      // opening looks again if the last look is more than ten minutes old
+      if (Date.now() - service.checkedAt > 600000) service.refresh()
+    }
   }
   Connections {
     target: root.service
     function onPanelOpenChanged() { if (!root.service.panelOpen) root.panelOpen = false }
   }
 
+  // ok | update | risky | running | broken
   readonly property string mood: service ? service.mood : "checking"
+  readonly property string shield: {
+    if (mood === "broken") return "broken"
+    if (mood === "risky" || mood === "wait") return "risky"
+    if (service && (service.updating || (service.busy && mood === "checking"))) return "running"
+    if (mood === "ready") return "update"
+    return "ok"
+  }
   readonly property bool alwaysShow: String(settings && settings.alwaysShow !== undefined ? settings.alwaysShow : "true") !== "false"
-  visible: alwaysShow || mood !== "calm" || panelOpen
+  visible: alwaysShow || shield !== "ok" || panelOpen
 
   readonly property string tip: {
     if (!service) return "Update Guard"
     var t = service.strings
     if (mood === "broken") return t.tn("tooltip.broken", service.openProblems.length).split("%1").join(Commons.I18n.formatNumber(service.openProblems.length))
-    if (mood === "caution") return t.tn("tooltip.caution", service.likelyIssues).split("%1").join(Commons.I18n.formatNumber(service.likelyIssues))
-    if (mood === "ready") return t.t("tooltip.ready")
+    if (mood === "risky") return t.t("tooltip.risky")
+    if (mood === "wait") return t.t("tooltip.wait")
+    if (mood === "ready") return service.verdictLevel === "safe" ? t.t("tooltip.safe") : t.t("tooltip.ready")
+    if (mood === "checking") return t.t("tooltip.checking")
     return t.t("tooltip.calm")
   }
 
@@ -50,9 +66,13 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: root.mood === "broken" ? "\u{F0ECC}" : root.mood === "caution" ? "\u{F0ECD}"
-        : root.mood === "ready" ? "\u{F11A2}" : "\u{F0CC8}"
-    active: root.mood === "broken"
+    text: root.shield === "broken" ? "\u{F0ECC}" : root.shield === "risky" ? "\u{F0ECD}"
+        : root.shield === "running" ? "\u{F01E0}" : root.shield === "update" ? "\u{F11A2}" : "\u{F0CC8}"
+    // a subtle tint: amber for wait/risky, the bar's own urgent color when broken
+    foreground: root.shield === "risky" ? Qt.tint(root.bar ? root.bar.barForeground : Commons.Color.foreground, Qt.rgba(Commons.Color.warning.r, Commons.Color.warning.g, Commons.Color.warning.b, 0.75))
+              : root.bar ? root.bar.barForeground : Commons.Color.foreground
+    active: root.shield === "broken"
+    dimmed: root.shield === "running"
     tooltipText: root.tip
     onPressed: function(b) {
       if (!root.service) return
@@ -69,7 +89,7 @@ BarWidget {
     open: root.panelOpen
     centerOnBar: false
     focusTarget: view.focusItem
-    contentWidth: panel.fittedContentWidth(Style.space(400))
+    contentWidth: panel.fittedContentWidth(Style.space(420))
     contentHeight: panel.fittedContentHeight(view.implicitHeight)
 
     GuardView {

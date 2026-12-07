@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "io.github.itscallssh.updateguard",
   "name": "Update Guard",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "author": "itscallssh",
   "license": "MIT",
-  "description": "Update with confidence. Before an update, Update Guard shows what it changes and which open Omarchy issues match your hardware and the exact versions you'd get. After it, it runs the same health checks as before (Wi-Fi, Bluetooth, audio, graphics, services, Hyprland config, crashes), confirms anything that stopped working, and helps you report it with a redacted report or roll back to the snapshot Omarchy took. Read-only: it never runs sudo or changes packages by itself.",
+  "description": "Update with confidence, and get back fast when an update breaks something. Before an update: a clear verdict (safe, wait, risky) from the open Omarchy issues that match your hardware and the exact versions you'd get, how the community is taking the release, workarounds people posted, and a preflight. After it: the same health checks as before, the likely culprit package, and one click to go back to its cached previous version or to Omarchy's snapshot. Works from a TTY too (update-guard doctor). Read-only: it never runs sudo or changes packages by itself.",
   "kinds": [
     "service",
     "bar-widget"
@@ -20,7 +20,7 @@
   },
   "barWidget": {
     "displayName": "Update Guard",
-    "description": "A shield that turns into an update sign when one is ready, amber when a known issue matches your machine, and red when something broke after an update. Click for details; right-click to check again.",
+    "description": "A shield that turns into an update sign when one is ready, amber when it's better to wait or risky for your machine, and red when something broke after an update. Click for the verdict, the health checks and \"Something's wrong\"; right-click to check again.",
     "category": "System",
     "aliases": [
       "update",
@@ -55,7 +55,7 @@
         "type": "boolean",
         "label": "Notify me",
         "defaultValue": true,
-        "description": "A notification when something stopped working after an update, and when an issue you watch is closed."
+        "description": "A notification when something stopped working after an update (it opens the panel on the problem), when an issue you watch is closed, and when it's safe to update."
       },
       {
         "key": "checkHours",

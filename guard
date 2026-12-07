@@ -4,19 +4,33 @@
 Read-only except for its own files under ~/.local/state/omarchy/update-guard and
 ~/.cache/omarchy/update-guard. Never runs sudo, never changes packages.
 
-Commands (each prints one JSON document on stdout):
-  pending            what an update would change, from a private pacman database
-  radar              open Omarchy issues that may affect this machine and this update
-  check              health checks for this machine right now
-  watch              compare health with the last baseline; record updates and regressions
-  baseline           take a fresh baseline now (run right before an update)
-  state              print the saved state
-  report <id>        a redacted bug report for an update record (markdown)
-  watch-issue <n> / unwatch-issue <n>
+Commands (each prints JSON on stdout, one document per line):
+  pending              what an update would change, from a private pacman database
+  radar [--no-github]  verdict, preflight, community signal and the open Omarchy issues
+                       that may affect this machine and this update (with workarounds)
+  preflight            free space, snapshot tool, power and network before an update
+  check [--stream]     health checks for this machine right now (--stream: one line per check)
+  symptom <area>       "something's wrong": live checks, recent package changes, likely
+                       culprits, matching issues and fix options for one area (streamed)
+  watch                compare health with the last baseline; record updates and regressions
+  baseline             take a fresh baseline now (run right before an update)
+  state                print the saved state
+  report <id>          a redacted bug report for an update record (markdown)
+  plan <pkg> [<ver>]   how to go back to the cached previous version of a package
+  workarounds <n>      likely workarounds quoted in an issue and its comments (never run)
+  watch-issue <n> / unwatch-issue <n> / watch-all / unwatch-all / poll-watched
+  open <view>          open the panel on a view (used by notifications)
+  install-cli          add ~/.local/bin/update-guard so `update-guard doctor` works from a TTY
   selftest
+
+Terminal commands (plain text, for a TTY when the desktop doesn't come up):
+  doctor [--report] [--no-color] [--no-checks]
+  downgrade <pkg> [<ver>] [--checks a,b]   asks first, then runs `sudo pacman -U` on the
+                                           cached files; you type your own password
 """
 
 import datetime as _dt
+import fnmatch
 import hashlib
 import json
 import os
@@ -27,9 +41,9 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 REPO = "omacom/omarchy"
-API = "https://api.github.com"
+API = os.environ.get("UG_API") or "https://api.github.com"   # tests point this at a local server
 UA = "omarchy-update-guard/" + VERSION
 
 HOME = os.path.expanduser("~")
@@ -41,6 +55,10 @@ PACMAN_LOG = os.environ.get("UG_PACMAN_LOG") or "/var/log/pacman.log"
 ROOT = os.environ.get("UG_ROOT") or ""          # tests point this at a fake /sys and /proc
 FAKE_ISSUES = os.environ.get("UG_FAKE_ISSUES")   # tests: a JSON list of issues instead of GitHub
 CONFIRM_DELAY = float(os.environ.get("UG_CONFIRM_DELAY") or 45)
+PKG_CACHE = os.environ.get("UG_PKG_CACHE") or "/var/cache/pacman/pkg"
+PACMAN_LOCAL = os.environ.get("UG_PACMAN_LOCAL") or "/var/lib/pacman/local"
+PLUGIN_ID = "io.github.itscallssh.updateguard"
+SELF = os.path.realpath(__file__)
 
 MAX_BODY = 4000
 MAX_TITLE = 300
@@ -154,6 +172,133 @@ def is_notable(name):
     return name in NOTABLE or name.startswith("linux-omarchy") or name.startswith("nvidia")
 
 
+KERNEL_RE = re.compile(r"^linux(-omarchy|-lts|-zen|-hardened|-aurora|-asahi|-g14|-cachyos|-rt)?$")
+GPU_RE = re.compile(r"^(nvidia.*|lib32-nvidia.*|opencl-nvidia|mesa|lib32-mesa|vulkan-.*|lib32-vulkan-.*|egl-wayland.*)$")
+
+# how a package is shown in "What changes"; first match wins
+GROUPS = [
+    ("graphics", r"^(mesa.*|lib32-mesa.*|nvidia.*|lib32-nvidia.*|opencl-.*|vulkan-.*|lib32-vulkan-.*|libdrm|lib32-libdrm|"
+                 r"egl-.*|libva.*|intel-media-driver|libvdpau.*|xf86-video-.*|wayland|wayland-protocols|libglvnd|"
+                 r"spirv-.*|llvm-libs|lib32-llvm-libs|aquamarine|hyprgraphics)$"),
+    ("audio", r"^(pipewire.*|lib32-pipewire.*|wireplumber.*|alsa-.*|sof-firmware|pulse.*|libpulse|lib32-libpulse|"
+              r"easyeffects|pamixer|playerctl|bluez-.*audio.*)$"),
+    ("network", r"^(networkmanager.*|iwd|wpa_supplicant|wireless-regdb|bluez.*|openssh|curl|libcurl.*|dhcpcd|"
+                r"systemd-resolvconf|nss-mdns|avahi|tailscale|wireguard-tools|iptables.*|nftables|ufw|libnm|impala|"
+                r"bluetui)$"),
+    ("system", r"^(linux.*|systemd.*|glibc|lib32-glibc|gcc-libs|lib32-gcc-libs|limine.*|mkinitcpio.*|"
+               r"snapper|plymouth.*|sudo|pacman.*|archlinux-keyring|filesystem|util-linux.*|e2fsprogs|btrfs-progs|"
+               r"dbus.*|polkit|cryptsetup|lvm2|device-mapper|kmod|amd-ucode|intel-ucode|fwupd|tpm2-.*|"
+               r"sbctl|base|coreutils|bash|openssl.*|zlib|xz|zstd|efibootmgr|upower|power-profiles-daemon|tlp)$"),
+    ("desktop", r"^(omarchy.*|hypr.*|quickshell.*|qt6-.*|qt5-.*|gtk[34].*|gtk4|xdg-desktop-portal.*|walker.*|"
+                r"elephant.*|mako|swayosd|uwsm|sddm|chromium|alacritty|ghostty|kitty|libinput|xkeyboard-config|"
+                r"fcitx5.*|ttf-.*|noto-fonts.*|fontconfig|cairo|pango|harfbuzz.*|swaybg|waybar|nautilus|"
+                r"xorg-xwayland|brightnessctl|wl-clipboard|grim|slurp|satty)$"),
+]
+
+
+def group_of(name):
+    for g, rx in GROUPS:
+        if re.match(rx, name):
+            return g
+    return "other"
+
+
+# "something's wrong": each symptom area has the checks that test it, the
+# packages that most often break it (with a weight), and the words issues use
+# for it. Patterns are fnmatch-style; "@kernel" is the running kernel family.
+AREAS = {
+    "wifi": {"checks": ["wifi"], "fix": "omarchy-restart-wifi",
+             "packages": [("@kernel", 3), ("linux-firmware*", 3), ("iwd", 3), ("networkmanager", 3),
+                          ("wpa_supplicant", 3), ("wireless-regdb", 2), ("libnm", 1), ("systemd", 1)],
+             "words": ["wifi", "wireless", "wlan", "iwd", "networkmanager", "iwlwifi", "ath11k", "ath12k", "mt7921",
+                       "mt7925", "rtw89", "network", "internet"]},
+    "bluetooth": {"checks": ["bluetooth"], "fix": "omarchy-restart-bluetooth",
+                  "packages": [("bluez*", 3), ("@kernel", 3), ("linux-firmware*", 3), ("systemd", 1)],
+                  "words": ["bluetooth", "bluez", "bluetoothd", "btusb", "airpods", "headset"]},
+    "sound": {"checks": ["audio-output"], "fix": "omarchy-restart-audio",
+              "packages": [("pipewire*", 3), ("wireplumber", 3), ("alsa*", 3), ("sof-firmware", 3), ("@kernel", 2),
+                           ("linux-firmware*", 2), ("libpulse", 1)],
+              "words": ["audio", "sound", "speaker", "speakers", "headphones", "pipewire", "wireplumber", "alsa",
+                        "sof", "volume", "hdmi"]},
+    "microphone": {"checks": ["audio-input"], "fix": "omarchy-restart-audio",
+                   "packages": [("pipewire*", 3), ("wireplumber", 3), ("alsa*", 3), ("sof-firmware", 3),
+                                ("@kernel", 2), ("linux-firmware*", 2)],
+                   "words": ["microphone", "mic", "audio", "pipewire", "wireplumber", "input", "recording"]},
+    "display": {"checks": ["panel", "backlight"], "fix": "",
+                "packages": [("@kernel", 3), ("mesa", 2), ("nvidia*", 2), ("hyprland", 3), ("aquamarine", 3),
+                             ("linux-firmware*", 2), ("brightnessctl", 2), ("hyprsunset", 1)],
+                "words": ["display", "screen", "monitor", "brightness", "backlight", "black", "flicker", "edp",
+                          "external", "resolution", "scaling", "hdr"]},
+    "graphics": {"checks": ["graphics", "crashes"], "fix": "",
+                 "packages": [("mesa*", 3), ("nvidia*", 3), ("lib32-nvidia*", 2), ("vulkan-*", 3), ("lib32-mesa", 2),
+                              ("hyprland", 2), ("aquamarine", 2), ("egl-wayland*", 2), ("@kernel", 2),
+                              ("linux-firmware*", 1), ("qt6-base", 1), ("llvm-libs", 1)],
+                 "words": ["gpu", "graphics", "crash", "crashes", "freeze", "freezes", "vulkan", "nvidia", "mesa",
+                           "amdgpu", "i915", "xe", "llvmpipe", "render", "rendering", "glitch", "artifacts"]},
+    "bar": {"checks": ["crashes", "user-services", "hyprland-config"], "fix": "omarchy-restart-shell",
+            "packages": [("quickshell*", 3), ("omarchy*", 3), ("qt6-*", 2), ("hyprland", 1)],
+            "words": ["bar", "shell", "quickshell", "waybar", "widget", "tray", "panel", "launcher", "walker",
+                      "notifications"]},
+    "input": {"checks": ["touchpad"], "fix": "",
+              "packages": [("libinput", 3), ("@kernel", 3), ("hyprland", 2), ("xkeyboard-config", 3),
+                           ("fcitx5*", 2), ("linux-firmware*", 1)],
+              "words": ["keyboard", "touchpad", "trackpad", "mouse", "input", "layout", "keys", "typing",
+                        "gesture", "gestures", "keybind", "keybinding"]},
+    "sleep": {"checks": ["services", "battery"], "fix": "",
+              "packages": [("@kernel", 3), ("systemd*", 2), ("hypridle", 3), ("hyprlock", 3), ("nvidia*", 2),
+                           ("mesa", 1), ("linux-firmware*", 2), ("upower", 1), ("power-profiles-daemon", 1)],
+              "words": ["sleep", "suspend", "resume", "hibernate", "hibernation", "lid", "wake", "idle", "lock",
+                        "battery", "drain"]},
+    "boot": {"checks": ["services", "user-services"], "fix": "",
+             "packages": [("@kernel", 3), ("limine*", 3), ("mkinitcpio*", 3), ("systemd*", 2), ("plymouth*", 2),
+                          ("sddm", 2), ("uwsm", 2), ("omarchy*", 2), ("nvidia*", 2), ("cryptsetup", 2),
+                          ("linux-firmware*", 1), ("amd-ucode", 1), ("intel-ucode", 1)],
+             "words": ["boot", "initramfs", "limine", "plymouth", "login", "sddm", "luks", "decrypt", "kernel",
+                       "panic", "splash", "uwsm", "grub", "tty"]},
+    "other": {"checks": [], "fix": "",
+              "packages": [("@kernel", 2), ("hyprland", 2), ("omarchy*", 2), ("mesa", 1), ("nvidia*", 1),
+                           ("quickshell", 1), ("systemd", 1), ("linux-firmware*", 1)],
+              "words": []},
+}
+
+# which area a failing check belongs to
+CHECK_AREA = {"wifi": "wifi", "bluetooth": "bluetooth", "audio-output": "sound", "audio-input": "microphone",
+              "panel": "display", "backlight": "display", "touchpad": "input", "graphics": "graphics",
+              "battery": "sleep", "services": "boot", "user-services": "bar", "hyprland-config": "bar",
+              "crashes": "graphics"}
+
+# a crashed process points straight at its package
+CRASH_PACKAGE = {"hyprland": "hyprland", "quickshell": "quickshell", "qs": "quickshell", "pipewire": "pipewire",
+                 "wireplumber": "wireplumber", "networkmanager": "networkmanager", "bluetoothd": "bluez",
+                 "xdg-desktop-portal-hyprland": "xdg-desktop-portal-hyprland",
+                 "xdg-desktop-portal": "xdg-desktop-portal", "hypridle": "hypridle", "hyprlock": "hyprlock",
+                 "walker": "walker", "mako": "mako", "uwsm": "uwsm", "iwd": "iwd"}
+
+# packages that must move together when going back (different pkgbases built
+# against each other); same-pkgbase split packages are found from the local db
+LINKED = [
+    ["nvidia-open", "nvidia-open-dkms", "nvidia", "nvidia-dkms", "nvidia-lts", "nvidia-utils", "lib32-nvidia-utils",
+     "opencl-nvidia", "nvidia-settings", "nvidia-open-lts"],
+    ["mesa", "lib32-mesa", "vulkan-radeon", "lib32-vulkan-radeon", "vulkan-intel", "lib32-vulkan-intel",
+     "vulkan-mesa-layers", "opencl-mesa", "libva-mesa-driver", "mesa-vdpau", "vulkan-swrast", "vulkan-nouveau"],
+    ["pipewire", "lib32-pipewire", "pipewire-pulse", "pipewire-alsa", "pipewire-jack", "pipewire-audio",
+     "libpipewire", "gst-plugin-pipewire"],
+    ["systemd", "systemd-libs", "systemd-sysvcompat", "systemd-resolvconf", "lib32-systemd"],
+]
+
+
+def area_weight(area, name):
+    best = 0
+    for pat, w in AREAS.get(area, {}).get("packages", []):
+        if pat == "@kernel":
+            ok = bool(KERNEL_RE.match(name))
+        else:
+            ok = fnmatch.fnmatchcase(name, pat)
+        if ok:
+            best = max(best, w)
+    return best
+
+
 def pending():
     """Pending upgrades from a private database (never the real one, never the lock)."""
     runtime = os.environ.get("XDG_RUNTIME_DIR") or ""
@@ -209,6 +354,10 @@ def cmd_pending():
     res = pending()
     pk = res["packages"]
     pk.sort(key=lambda p: (not is_notable(p["name"]), p["name"]))
+    for p in pk:
+        p["group"] = group_of(p["name"])
+        if is_notable(p["name"]):
+            p["notable"] = True
     om = next((p for p in pk if p["name"] in ("omarchy", "omarchy-dev")), None)
     doc = {"ok": res["ok"], "error": res.get("error", ""), "count": len(pk), "packages": pk[:400],
            "ready": update_ready(pk) if res["ok"] else False,
@@ -389,6 +538,7 @@ HARDWARE_PREFIX = [
     ("mt79", lambda p: _has_mod(p, "mt7921e", "mt7925e", "mt7921_common", "mt7925_common", "mt7996e")),
     ("rtl88", lambda p: any(m.startswith(("rtw88", "rtw89")) for m in p["modules"]) if p["modules"] else None),
     ("rtl89", lambda p: any(m.startswith("rtw89") for m in p["modules"]) if p["modules"] else None),
+    ("rtl815", lambda p: _has_mod(p, "r8152")),          # USB Ethernet (RTL8152/8153/8156/8157/8159)
     ("rtl81", lambda p: _has_mod(p, "r8169", "r8125", "r8126")),
     ("rtx", lambda p: "nvidia" in p["gpus"]),
     ("gtx", lambda p: "nvidia" in p["gpus"]),
@@ -561,6 +711,8 @@ def assess(issue, changes, installed, known_names, profile):
 
     if hw_hits:
         points += 2
+        # the most specific word ("NVIDIA" over "LUKS" or "laptop") says why it matched
+        hw_hits.sort(key=lambda w: w in BROAD_HARDWARE)
         reasons.append(("hardware", hw_hits[0], ""))
     if "verified" in labels:
         points += 2
@@ -594,10 +746,20 @@ def assess(issue, changes, installed, known_names, profile):
 
 # ----------------------------------------------------------------- GitHub
 
-def http_json(url, cache_key=None):
-    """GET with ETag cache; a 304 costs no rate limit. Returns (doc, from_cache, error)."""
+def _limit_path():
+    return os.path.join(CACHE_DIR, "rate-limit.json")
+
+
+def http_json(url, cache_key=None, headers_out=None):
+    """GET with ETag cache; a 304 costs no rate limit. Returns (doc, from_cache, error).
+    Unauthenticated on purpose: no token is read from anywhere. After GitHub says
+    "rate limited", nothing is asked again until its reset time; cached answers
+    are used meanwhile and nothing is shown as an error."""
     cpath = os.path.join(CACHE_DIR, "http-" + hashlib.sha1((cache_key or url).encode()).hexdigest()[:16] + ".json")
     cached = load_json(cpath, None)
+    lim = load_json(_limit_path(), {})
+    if lim.get("until", 0) > now() and lim.get("api") == API:
+        return (cached or {}).get("doc"), True, "rate-limited"
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/vnd.github+json",
                                                "X-GitHub-Api-Version": "2022-11-28"})
     if cached and cached.get("etag"):
@@ -613,8 +775,18 @@ def http_json(url, cache_key=None):
     except urllib.error.HTTPError as e:
         if e.code == 304 and cached:
             return cached.get("doc"), True, ""
-        err = "rate-limited" if e.code in (403, 429) else "http-%d" % e.code
-        return (cached or {}).get("doc"), True, err
+        if e.code in (403, 429):
+            try:
+                reset = float(e.headers.get("X-RateLimit-Reset") or 0)
+            except (TypeError, ValueError):
+                reset = 0
+            until = reset if now() < reset < now() + 3700 else now() + 600
+            try:
+                save_json(_limit_path(), {"until": until, "api": API})
+            except (OSError, RuntimeError):
+                pass
+            return (cached or {}).get("doc"), True, "rate-limited"
+        return (cached or {}).get("doc"), True, "http-%d" % e.code
     except (urllib.error.URLError, OSError, ValueError):
         return (cached or {}).get("doc"), True, "offline"
 
@@ -626,7 +798,18 @@ def slim_issue(i):
             "body": clip(i.get("body"), MAX_BODY), "url": "https://github.com/%s/issues/%d" % (REPO, i["number"]),
             "labels": [clip(l.get("name"), 40) for l in (i.get("labels") or []) if isinstance(l, dict)][:8],
             "comments": int(i.get("comments") or 0), "created": clip(i.get("created_at"), 25),
-            "updated": clip(i.get("updated_at"), 25), "state": i.get("state", "open")}
+            "updated": clip(i.get("updated_at"), 25), "state": i.get("state", "open"),
+            "closed": clip(i.get("closed_at"), 25), "assoc": clip(i.get("author_association"), 20),
+            "votes": _votes(i.get("reactions"))}
+
+
+def _votes(r):
+    if not isinstance(r, dict):
+        return 0
+    try:
+        return int(r.get("+1") or 0) + int(r.get("heart") or 0) + int(r.get("hooray") or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def fetch_issues(names):
@@ -657,30 +840,6 @@ def fetch_issues(names):
     return list(issues.values()), err
 
 
-def cmd_radar():
-    pend = load_json(os.path.join(CACHE_DIR, "pending.json"), None)
-    if not pend:
-        res = pending()
-        pend = {"packages": res["packages"], "ok": res["ok"]}
-    changes = {p["name"]: {"old": p["old"], "new": p["new"]} for p in pend.get("packages", [])}
-    installed = installed_packages()
-    known = sync_names() | set(installed)
-    profile = machine_profile()
-    issues, err = fetch_issues(list(changes)) if changes else ([], "")
-    found = []
-    for i in issues:
-        a = assess(i, changes, installed, known, profile)
-        if a:
-            found.append(a)
-    found.sort(key=lambda a: (-a["points"], a["created"]), reverse=False)
-    found.sort(key=lambda a: -a["points"])
-    doc = {"ok": not err or bool(issues), "error": err, "scanned": len(issues), "issues": found[:8],
-           "likely": sum(1 for a in found if a["verdict"] == "likely"), "checked": iso(now()),
-           "machine": machine_summary(profile)}
-    save_json(os.path.join(CACHE_DIR, "radar.json"), doc)
-    out(doc)
-
-
 def machine_summary(p):
     bits = []
     if p["vendor"]:
@@ -696,76 +855,100 @@ CRASH_WATCH = ("hyprland", "quickshell", "qs", "pipewire", "wireplumber", "netwo
                "uwsm", "iwd")
 
 
-def own_checks(have_rollcall):
-    checks = []
-
+def _check_user_services():
     code, so, _ = run(["systemctl", "--user", "--failed", "--no-legend", "--plain"], timeout=10)
     if code in (127, 124):
-        checks.append({"id": "user-services", "result": "skip", "detail": "systemd user manager not reachable"})
-    else:
-        units = [l.split()[0] for l in so.splitlines() if l.strip()]
-        checks.append({"id": "user-services", "result": "fail" if units else "pass",
-                       "detail": ", ".join(units[:4]) if units else "no user service has failed"})
+        return {"id": "user-services", "result": "skip", "detail": "systemd user manager not reachable"}
+    units = [l.split()[0] for l in so.splitlines() if l.strip()]
+    return {"id": "user-services", "result": "fail" if units else "pass",
+            "detail": ", ".join(units[:4]) if units else "no user service has failed"}
 
+
+def _check_hyprland_config():
     code, so, _ = run(["hyprctl", "configerrors"], timeout=5)
     if code != 0:
-        checks.append({"id": "hyprland-config", "result": "skip", "detail": "Hyprland not reachable"})
-    else:
-        errs = [l for l in so.splitlines() if l.strip() and "no errors" not in l.lower()]
-        checks.append({"id": "hyprland-config", "result": "fail" if errs else "pass",
-                       "detail": clip(errs[0], 160) if errs else "no configuration errors"})
+        return {"id": "hyprland-config", "result": "skip", "detail": "Hyprland not reachable"}
+    errs = [l for l in so.splitlines() if l.strip() and "no errors" not in l.lower()]
+    return {"id": "hyprland-config", "result": "fail" if errs else "pass",
+            "detail": clip(errs[0], 160) if errs else "no configuration errors"}
 
+
+def _check_crashes():
     code, so, _ = run(["coredumpctl", "list", "--since=-2h", "--no-legend", "--no-pager", "-q", "--json=short"],
                       timeout=10)
     if code == 127:
-        checks.append({"id": "crashes", "result": "skip", "detail": "coredumpctl missing"})
-    else:
-        names = []
-        try:
-            for c in json.loads(so or "[]"):
-                exe = os.path.basename(str(c.get("exe") or "")).lower()
-                if exe in CRASH_WATCH:
-                    names.append(exe)
-        except ValueError:
-            pass
-        names = sorted(set(names))
-        checks.append({"id": "crashes", "result": "fail" if names else "pass",
-                       "detail": ", ".join(names) if names else "no desktop process crashed in the last two hours"})
-
-    if not have_rollcall:
-        code, so, _ = run(["systemctl", "--failed", "--no-legend", "--plain"], timeout=10)
-        units = [l.split()[0] for l in so.splitlines() if l.strip()] if code == 0 else []
-        checks.append({"id": "services", "result": "skip" if code != 0 else "fail" if units else "pass",
-                       "detail": ", ".join(units[:4]) if units else "no system service has failed"})
-        code, so, _ = run(["pactl", "-f", "json", "list", "sinks"], timeout=5)
-        if code != 0:
-            checks.append({"id": "audio-output", "result": "fail" if code == 1 else "skip",
-                           "detail": "PipeWire did not answer"})
-        else:
-            try:
-                sinks = [s for s in json.loads(so) if "null" not in str(s.get("name", "")).lower()]
-            except ValueError:
-                sinks = []
-            checks.append({"id": "audio-output", "result": "pass" if sinks else "fail",
-                           "detail": "%d output(s)" % len(sinks) if sinks else "no audio output reaches PipeWire"})
-        bt = ROOT + "/sys/class/bluetooth"
-        if os.path.isdir(bt) and os.listdir(bt):
-            code, so, _ = run(["systemctl", "is-active", "bluetooth"], timeout=5)
-            checks.append({"id": "bluetooth", "result": "pass" if so.strip() == "active" else "fail",
-                           "detail": "bluetooth service " + (so.strip() or "unknown")})
-        code, so, _ = run(["nmcli", "-t", "-f", "TYPE,STATE", "device"], timeout=5)
-        if code == 0 and "wifi:" in so:
-            bad = "wifi:unavailable" in so
-            checks.append({"id": "wifi", "result": "fail" if bad else "pass",
-                           "detail": "Wi-Fi adapter unavailable" if bad else "Wi-Fi adapter available"})
-    return checks
+        return {"id": "crashes", "result": "skip", "detail": "coredumpctl missing"}
+    names = []
+    try:
+        for c in json.loads(so or "[]"):
+            exe = os.path.basename(str(c.get("exe") or "")).lower()
+            if exe in CRASH_WATCH:
+                names.append(exe)
+    except ValueError:
+        pass
+    names = sorted(set(names))
+    return {"id": "crashes", "result": "fail" if names else "pass",
+            "detail": ", ".join(names) if names else "no desktop process crashed in the last two hours"}
 
 
-def health():
+def _check_services():
+    code, so, _ = run(["systemctl", "--failed", "--no-legend", "--plain"], timeout=10)
+    units = [l.split()[0] for l in so.splitlines() if l.strip()] if code == 0 else []
+    return {"id": "services", "result": "skip" if code != 0 else "fail" if units else "pass",
+            "detail": ", ".join(units[:4]) if units else "no system service has failed"}
+
+
+def _check_audio_output():
+    code, so, _ = run(["pactl", "-f", "json", "list", "sinks"], timeout=5)
+    if code != 0:
+        return {"id": "audio-output", "result": "fail" if code == 1 else "skip", "detail": "PipeWire did not answer"}
+    try:
+        sinks = [s for s in json.loads(so) if "null" not in str(s.get("name", "")).lower()]
+    except ValueError:
+        sinks = []
+    return {"id": "audio-output", "result": "pass" if sinks else "fail",
+            "detail": "%d output(s)" % len(sinks) if sinks else "no audio output reaches PipeWire"}
+
+
+def _check_bluetooth():
+    bt = ROOT + "/sys/class/bluetooth"
+    if not (os.path.isdir(bt) and os.listdir(bt)):
+        return {"id": "bluetooth", "result": "skip", "detail": "no Bluetooth controller"}
+    code, so, _ = run(["systemctl", "is-active", "bluetooth"], timeout=5)
+    return {"id": "bluetooth", "result": "pass" if so.strip() == "active" else "fail",
+            "detail": "bluetooth service " + (so.strip() or "unknown")}
+
+
+def _check_wifi():
+    code, so, _ = run(["nmcli", "-t", "-f", "TYPE,STATE", "device"], timeout=5)
+    if code != 0 or "wifi:" not in so:
+        return {"id": "wifi", "result": "skip", "detail": "no Wi-Fi adapter seen by NetworkManager"}
+    bad = "wifi:unavailable" in so
+    return {"id": "wifi", "result": "fail" if bad else "pass",
+            "detail": "Wi-Fi adapter unavailable" if bad else "Wi-Fi adapter available"}
+
+
+OWN_ALWAYS = [("user-services", _check_user_services), ("hyprland-config", _check_hyprland_config),
+              ("crashes", _check_crashes)]
+OWN_FALLBACK = [("services", _check_services), ("audio-output", _check_audio_output),
+                ("bluetooth", _check_bluetooth), ("wifi", _check_wifi)]
+
+
+def own_check_list(have_rollcall):
+    return OWN_ALWAYS + ([] if have_rollcall else OWN_FALLBACK)
+
+
+def own_checks(have_rollcall):
+    checks = [fn() for _, fn in own_check_list(have_rollcall)]
+    # the fallback reports an absent radio as a skip, which v1 left out
+    return [c for c in checks if not (c["result"] == "skip" and c["id"] in ("bluetooth", "wifi") and not have_rollcall)]
+
+
+def rollcall(ids=None):
+    """(checks, machine, meta) from omarchy rollcall, or ([], {}, {}) without it."""
     rc_path = os.environ.get("UG_ROLLCALL") or "omarchy-rollcall"
-    code, so, _ = run([rc_path, "--json"], timeout=60)
+    code, so, _ = run([rc_path, "--json"] + list(ids or []), timeout=60)
     checks, machine, meta = [], {}, {}
-    have = False
     if code != 127 and so.strip().startswith("{"):
         try:
             doc = json.loads(so)
@@ -775,10 +958,25 @@ def health():
             machine = doc.get("machine") or {}
             meta = {"omarchy": clip(doc.get("omarchy"), 40), "kernel": clip(doc.get("kernel"), 60),
                     "channel": clip(doc.get("channel"), 20)}
-            have = bool(checks)
         except ValueError:
             pass
-    checks += own_checks(have)
+    return checks, machine, meta
+
+
+def health(emit=None):
+    """All checks. `emit(check)` is called as each result is known (for --stream)."""
+    checks, machine, meta = rollcall()
+    have = bool(checks)
+    if emit:
+        for c in checks:
+            emit(c)
+    for cid, fn in own_check_list(have):
+        c = fn()
+        if not have and c["result"] == "skip" and cid in ("bluetooth", "wifi"):
+            continue
+        checks.append(c)
+        if emit:
+            emit(c)
     if not meta:
         code, so, _ = run(["omarchy-version"], timeout=5)
         meta = {"omarchy": so.strip()[:40], "kernel": os.uname().release, "channel": ""}
@@ -786,26 +984,43 @@ def health():
             "boot": read("/proc/sys/kernel/random/boot_id") or ""}
 
 
-def cmd_check():
-    out(health())
+def cmd_check(stream=False):
+    if not stream:
+        out(health())
+        return
+    last = load_json(state_path(), None) or {}
+    known = list(((last.get("baseline") or {}).get("checks") or {}).keys())
+    out({"phase": "start", "ids": known})
+    h = health(emit=lambda c: out({"phase": "check", "id": c["id"], "result": c["result"], "detail": c["detail"]}))
+    h["phase"] = "done"
+    out(h)
 
 
-def recheck(ids):
-    """Run only these checks again."""
+def recheck(ids, emit=None):
+    """Run only these checks again: {id: result}."""
+    own = dict(OWN_ALWAYS + OWN_FALLBACK)
     rc_ids = [i for i in ids if i not in ("user-services", "hyprland-config", "crashes")]
     res = {}
+    details = {}
+    have = False
     if rc_ids:
-        rc_path = os.environ.get("UG_ROLLCALL") or "omarchy-rollcall"
-        code, so, _ = run([rc_path, "--json"] + rc_ids, timeout=60)
-        try:
-            for c in json.loads(so).get("checks", []):
-                res[c["id"]] = c["result"]
-        except (ValueError, AttributeError):
-            pass
-    if len(res) < len(ids):
-        h = health()
-        for c in h["checks"]:
-            res.setdefault(c["id"], c["result"])
+        checks, _, _ = rollcall(rc_ids)
+        have = bool(checks)
+        for c in checks:
+            res[c["id"]] = c["result"]
+            details[c["id"]] = c["detail"]
+            if emit:
+                emit(c)
+    for i in ids:
+        if i in res:
+            continue
+        if i in own and (i in ("user-services", "hyprland-config", "crashes") or not have):
+            c = own[i]()
+            res[i] = c["result"]
+            details[i] = c["detail"]
+            if emit:
+                emit(c)
+    recheck.details = details
     return res
 
 
@@ -905,7 +1120,11 @@ def take_baseline(state, h):
 def evaluate(state, before, h, record):
     """Fill record's regressions/fixes from before -> h, confirming each regression once."""
     after = checks_map(h)
-    cand = [cid for cid, b in before.items() if b["result"] == "pass" and after.get(cid, {}).get("result") == "fail"]
+    # a problem already open from an earlier update is not blamed again (going
+    # back to one package before a restart, say, leaves it failing a while)
+    known = {o["id"] for o in state.get("open", []) if o.get("update") != record.get("id")}
+    cand = [cid for cid, b in before.items() if b["result"] == "pass" and after.get(cid, {}).get("result") == "fail"
+            and cid not in known]
     confirmed = []
     if cand:
         if CONFIRM_DELAY > 0:
@@ -946,7 +1165,22 @@ def watch(force_baseline=False):
                    if re.match(r"^linux(-omarchy|-lts|-zen|-hardened)?$", p["name"])), None),
                "before": base["checks"], "baseline_at": base["at"], "before_meta": base.get("meta", {}),
                "after_meta": h["meta"], "reboot_pending": kernel_pending_reboot(), "boot": h["boot"]}
+        if pk and all(p.get("how") == "downgraded" for p in pk):
+            rec["kind"] = "downgrade"
         confirmed = evaluate(state, base["checks"], h, rec)
+        # going back (or a fix) can make an open problem pass again
+        cur = checks_map(h)
+        still = []
+        for o in state.get("open", []):
+            if cur.get(o["id"], {}).get("result") == "pass":
+                for u in state.get("updates", []):
+                    if u["id"] == o["update"]:
+                        u.setdefault("resolved", []).append(o["id"])
+                        if rec.get("kind") == "downgrade":
+                            u.setdefault("resolved_by", {})[o["id"]] = rec["id"]
+            else:
+                still.append(o)
+        state["open"] = still
         state["updates"] = ([rec] + [u for u in state.get("updates", []) if u.get("id") != rec["id"]])[:20]
         for c in confirmed:
             state["open"] = [o for o in state.get("open", []) if o["id"] != c]
@@ -974,11 +1208,16 @@ def watch(force_baseline=False):
             cur = checks_map(h)
             # regressions that pass again are resolved
             still = []
+            ups = state.get("updates", [])
             for o in state.get("open", []):
                 if cur.get(o["id"], {}).get("result") == "pass":
-                    for u in state.get("updates", []):
-                        if u["id"] == o["update"]:
-                            u.setdefault("resolved", []).append(o["id"])
+                    idx = next((k for k, u in enumerate(ups) if u["id"] == o["update"]), None)
+                    if idx is not None:
+                        ups[idx].setdefault("resolved", []).append(o["id"])
+                        # going back to a package since then (and a restart) fixed it
+                        back = next((u for u in ups[:idx] if u.get("kind") == "downgrade"), None)
+                        if back:
+                            ups[idx].setdefault("resolved_by", {})[o["id"]] = back["id"]
                 else:
                     still.append(o)
             state["open"] = still
@@ -1008,7 +1247,8 @@ def public_state(state, h=None, action=""):
     slim = []
     for u in ups:
         slim.append({k: u.get(k) for k in ("id", "start", "end", "count", "omarchy", "kernel", "regressions",
-                                            "fixed", "resolved", "reboot_pending", "after_meta", "before_meta")})
+                                            "fixed", "resolved", "resolved_by", "reboot_pending", "after_meta",
+                                            "before_meta", "kind")})
         slim[-1]["notable"] = [p for p in u.get("packages", []) if is_notable(p["name"])][:10]
         slim[-1]["after"] = u.get("after", {})
     return {"action": action, "baseline_at": (state.get("baseline") or {}).get("at"),
@@ -1016,13 +1256,43 @@ def public_state(state, h=None, action=""):
                                                ((state.get("baseline") or {}).get("checks") or {}).items()],
             "rollcall": h["rollcall"] if h else None,
             "updates": slim, "open": state.get("open", []), "watched": state.get("watched", []),
+            "safe": state.get("safe"), "downgrades": state.get("downgrades", [])[:5],
             "meta": h["meta"] if h else (state.get("baseline") or {}).get("meta", {})}
+
+
+def problem_help(state, related):
+    """For each open problem: the changed packages most likely behind it, and how to go back."""
+    res = {}
+    ups = {u["id"]: u for u in state.get("updates", [])}
+    for o in state.get("open", []):
+        u = ups.get(o.get("update"))
+        if not u:
+            continue
+        changes = {p["name"]: p for p in u.get("packages", []) if p.get("how") != "downgraded"}
+        area = CHECK_AREA.get(o["id"], "other")
+        crashed = [w for w in tokens(o.get("detail", "")) if w in CRASH_PACKAGE] if o["id"] == "crashes" else []
+        ranked = rank_culprits([area], changes, related, crashed)
+        plan = None
+        if ranked:
+            top = ranked[0]
+            plan = downgrade_plan(top["name"], top["old"], changes)
+        res[o["id"]] = {"area": area, "culprits": ranked[:3], "plan": plan}
+    return res
 
 
 def cmd_watch():
     state, h, action = watch()
     doc = public_state(state, h, action)
     doc["related"] = related_issues(state) if state.get("open") else []
+    doc["help"] = problem_help(state, doc["related"]) if state.get("open") else {}
+    # kept for the panel's next start and for `doctor`, which works offline
+    if state.get("open") and doc["related"]:
+        state["related"] = [{"number": r["number"], "title": r["title"], "mentions": r.get("mentions", [])}
+                            for r in doc["related"]]
+        save_json(state_path(), state)
+    elif not state.get("open") and state.get("related"):
+        state["related"] = []
+        save_json(state_path(), state)
     out(doc)
 
 
@@ -1033,7 +1303,10 @@ def cmd_baseline():
 
 def cmd_state():
     state = load_json(state_path(), None) or empty_state()
-    out(public_state(state))
+    doc = public_state(state)
+    doc["related"] = state.get("related", []) if state.get("open") else []
+    doc["help"] = problem_help(state, doc["related"]) if state.get("open") else {}
+    out(doc)
 
 
 CHECK_WORDS = {
@@ -1076,14 +1349,20 @@ def related_issues(state):
         a = assess(i, changed, installed, known, profile)
         if a:
             a["points"] += 2
+            a["mentions"] = mentioned_packages(i, changed)
             res.append(a)
         elif t & {"after", "update", "upgrade", "since", "broke", "broken", "regression"} and \
                 (i.get("created") or "") >= iso(last["start"] - 86400)[:10]:
             res.append({"number": i["number"], "title": i["title"], "url": i["url"], "labels": i.get("labels", []),
                         "comments": i.get("comments", 0), "created": i.get("created", ""), "points": 2,
-                        "verdict": "possible", "packages": [], "reasons": [{"kind": "symptom", "what": "", "version": ""}]})
+                        "verdict": "possible", "packages": [], "mentions": mentioned_packages(i, changed),
+                        "reasons": [{"kind": "symptom", "what": "", "version": ""}]})
     res.sort(key=lambda a: -a["points"])
-    return res[:4]
+    res = res[:4]
+    raw = {i["number"]: i for i in issues}
+    for a in res[:2]:
+        a["workarounds"] = workarounds_for(raw.get(a["number"], a))
+    return res
 
 
 # ----------------------------------------------------------------- report
@@ -1143,13 +1422,27 @@ def cmd_report(rid):
              REPO, urllib.request.quote(clip(title, 120)), urllib.request.quote(body[:6000]))})
 
 
+def _secrets():
+    """Strings that must never leave the machine in a report."""
+    out_ = {os.environ.get("USER") or "", os.path.basename(HOME), os.uname().nodename}
+    for f in ("product_serial", "board_serial", "chassis_serial", "product_uuid"):
+        v = read("/sys/class/dmi/id/" + f)
+        if v:
+            out_.add(v)
+    code, so, _ = run(["nmcli", "-t", "-f", "NAME", "connection", "show"], timeout=5)
+    if code == 0:
+        out_.update(l.strip() for l in so.splitlines()[:40])
+    return {x for x in out_ if x and len(x) >= 3 and x.lower() not in ("lo", "root", "wired connection 1")}
+
+
 def redact(text):
-    user = os.environ.get("USER") or os.path.basename(HOME)
-    host = os.uname().nodename
-    for secret in {user, host}:
-        if secret and len(secret) >= 3:
-            text = re.sub(re.escape(secret), "<redacted>", text, flags=re.I)
+    text = text.replace(HOME + "/", "~/")
+    for secret in sorted(_secrets(), key=len, reverse=True):
+        text = re.sub(r"(?<![\w])" + re.escape(secret) + r"(?![\w])", "<redacted>", text, flags=re.I)
     text = re.sub(r"\b([0-9a-f]{2}:){5}[0-9a-f]{2}\b", "<mac>", text, flags=re.I)
+    octet = r"(?:25[0-5]|2[0-4]\d|1?\d?\d)"
+    text = re.sub(r"(?<![\d.])(?:%s\.){3}%s(?![\d.])" % (octet, octet), "<ip>", text)
+    text = re.sub(r"(?i)\b(serial|ssid)(\s*[:=]\s*)\S+", r"\1\2<redacted>", text)
     return text
 
 
@@ -1162,28 +1455,1021 @@ def cmd_watch_issue(n, on):
         radar = load_json(os.path.join(CACHE_DIR, "radar.json"), {})
         title = next((i["title"] for i in radar.get("issues", []) if i["number"] == n), "")
         w.append({"number": n, "title": title, "state": "open", "since": now()})
-    state["watched"] = w[-10:]
+    state["watched"] = w[-20:]
     save_json(state_path(), state)
     out({"ok": True, "watched": state["watched"]})
 
 
 def cmd_poll_watched():
-    """Check watched issues; report the ones that were closed since last time."""
+    """Check watched issues; report the ones closed since last time, and whether
+    "tell me when it's safe" can say so now."""
     state = load_json(state_path(), None) or empty_state()
     closed = []
+    fake = load_json(FAKE_ISSUES, []) if FAKE_ISSUES else None
     for w in state.get("watched", []):
         if w.get("state") != "open":
             continue
-        if FAKE_ISSUES:
-            doc = next((i for i in load_json(FAKE_ISSUES, []) if i.get("number") == w["number"]), None)
+        if fake is not None:
+            doc = next((i for i in fake if i.get("number") == w["number"]), None)
         else:
             doc, _, _ = http_json("%s/repos/%s/issues/%d" % (API, REPO, w["number"]))
         if isinstance(doc, dict) and doc.get("state") == "closed":
             w["state"] = "closed"
             w["closed"] = clip(doc.get("closed_at") or "", 25)
             closed.append({"number": w["number"], "title": clip(doc.get("title") or w.get("title"), MAX_TITLE)})
+    safe_now = None
+    safe = state.get("safe")
+    if safe and not safe.get("done"):
+        states = {w["number"]: w.get("state") for w in state.get("watched", [])}
+        if safe.get("issues") and all(states.get(n) == "closed" for n in safe["issues"]):
+            safe_now = {"reason": "closed", "target": safe.get("target", ""), "n": len(safe["issues"])}
+        else:
+            pend = load_json(os.path.join(CACHE_DIR, "pending.json"), {}) or {}
+            om = pend.get("omarchy") or {}
+            if om.get("new") and safe.get("target") and short_version(om["new"]) != short_version(safe["target"]):
+                safe_now = {"reason": "release", "version": short_version(om["new"]), "target": safe["target"]}
+        if safe_now:
+            safe["done"] = True
+            safe["result"] = safe_now
     save_json(state_path(), state)
-    out({"ok": True, "closed": closed, "watched": state.get("watched", [])})
+    out({"ok": True, "closed": closed, "watched": state.get("watched", []), "safe": state.get("safe"),
+         "safe_now": safe_now})
+
+
+# ----------------------------------------------------------------- recent package changes
+
+def log_sessions(days=45, limit=8):
+    """Package transactions in pacman.log from the last `days`, newest first.
+    One session per `transaction started` (or per minute when the log has none)."""
+    try:
+        size = os.path.getsize(PACMAN_LOG)
+        with open(PACMAN_LOG, encoding="utf-8", errors="replace") as f:
+            if size > 6 * 1024 * 1024:
+                f.seek(size - 6 * 1024 * 1024)
+                f.readline()
+            lines = f.readlines()
+    except OSError:
+        return []
+    since = now() - days * 86400
+    sessions, cur, last_ts = [], None, None
+    for line in lines:
+        m = LOG_LINE.match(line.rstrip("\n"))
+        if not m:
+            continue
+        ts = parse_ts(m.group(1))
+        if ts is None or ts < since:
+            continue
+        msg = m.group(3)
+        if msg.startswith("transaction started") or cur is None or (last_ts and ts - last_ts > 900):
+            if cur and cur["packages"]:
+                sessions.append(cur)
+            cur = {"start": ts, "end": ts, "packages": {}}
+        last_ts = ts
+        mm = re.match(r"^(upgraded|downgraded) (\S+) \((\S+) -> (\S+)\)", msg)
+        if mm:
+            name = mm.group(2)
+            old = cur["packages"].get(name, {}).get("old", mm.group(3))
+            cur["packages"][name] = {"name": name, "old": old, "new": mm.group(4), "how": mm.group(1)}
+            cur["end"] = ts
+        else:
+            mm = re.match(r"^installed (\S+) \((\S+)\)", msg)
+            if mm:
+                cur["packages"][mm.group(1)] = {"name": mm.group(1), "old": "", "new": mm.group(2), "how": "installed"}
+                cur["end"] = ts
+    if cur and cur["packages"]:
+        sessions.append(cur)
+    sessions.reverse()
+    return sessions[:limit]
+
+
+def recent_changes(n=3):
+    """What changed in the last n package sessions: name -> {old,new,how,when}.
+    A package moved twice keeps its oldest old and newest new."""
+    res = {}
+    for sess in reversed(log_sessions()[:n]):
+        for name, p in sess["packages"].items():
+            if name in res and p["how"] != "downgraded":
+                res[name] = dict(res[name], new=p["new"], when=sess["end"])
+            else:
+                res[name] = dict(p, when=sess["end"])
+    return res
+
+
+# ----------------------------------------------------------------- culprit inference
+
+def mentioned_packages(issue, changes):
+    """Changed packages an issue names in its title or body."""
+    text = " ".join(tokens((issue.get("title") or "") + " " + (issue.get("body") or "")))
+    found = []
+    for name in changes:
+        if len(name) < 3 or name in STOP_PACKAGES:
+            continue
+        if re.search(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])", text):
+            found.append(name)
+    return found[:8]
+
+
+def rank_culprits(areas, changes, issues=None, crashed=None):
+    """Changed packages, most likely responsible first.
+    areas: symptom areas; changes: name -> {old,new,how}; issues: matched issues with
+    'mentions' (or title/body); crashed: process names that dumped core."""
+    scores = []
+    issues = issues or []
+    crash_pkgs = {CRASH_PACKAGE.get(c) for c in (crashed or [])}
+    for name, ch in changes.items():
+        if ch.get("how") in ("downgraded", "removed") or not ch.get("new"):
+            continue
+        why, score = [], 0
+        w = max([area_weight(a, name) for a in areas] or [0])
+        if w:
+            score += w * 2
+            why.append("area")
+        if name in crash_pkgs:
+            score += 8
+            why.append("crashed")
+        n_iss = 0
+        for i in issues:
+            ment = i.get("mentions")
+            if ment is None:
+                ment = mentioned_packages(i, {name: ch})
+            if name in ment:
+                n_iss += 1
+        if n_iss:
+            score += min(n_iss, 2) * 3
+            why.append("issues")
+        if score == 0:
+            continue
+        if ch.get("old") and series(ch["old"]) and series(ch["new"]) and series(ch["old"]) != series(ch["new"]):
+            score += 1
+            why.append("jump")
+            # a new kernel series touches every driver at once
+            if KERNEL_RE.match(name) and any(a not in ("bar", "other") for a in areas):
+                score += 1
+        if is_notable(name):
+            score += 1
+        if ch.get("how") == "installed":
+            score -= 2
+        # a header or a split companion never beats the package it rides with
+        if name.endswith("-headers") or name.endswith("-docs"):
+            score -= 4
+        scores.append({"name": name, "old": ch.get("old", ""), "new": ch["new"], "score": score, "why": why,
+                       "issues": n_iss})
+    scores.sort(key=lambda x: (-x["score"], x["name"]))
+    return scores[:5]
+
+
+# ----------------------------------------------------------------- going back to one package
+
+NAME_RE = re.compile(r"^[a-z0-9@_+][a-z0-9@._+-]{0,120}$")
+VER_RE = re.compile(r"^(\d+:)?[0-9A-Za-z._+~]+-[0-9.]+$")
+ARCHES = ("x86_64", "any", "aarch64", "armv7h")
+
+
+def pkgbase(name):
+    """%BASE% from the local package db (read-only, no lock), or the name itself."""
+    try:
+        for d in os.listdir(PACMAN_LOCAL):
+            if d.startswith(name + "-") and re.match(re.escape(name) + r"-[^-]+-[^-]+$", d):
+                try:
+                    with open(os.path.join(PACMAN_LOCAL, d, "desc"), encoding="utf-8", errors="replace") as f:
+                        desc = f.read()
+                except OSError:
+                    desc = ""
+                m = re.search(r"%BASE%\n([^\n]+)", desc or "")
+                return m.group(1).strip() if m else name
+    except OSError:
+        pass
+    return name
+
+
+def cache_file(name, version):
+    """The cached package file for exactly this name and version, or None."""
+    if not NAME_RE.match(name or "") or not VER_RE.match(version or ""):
+        return None
+    try:
+        files = os.listdir(PKG_CACHE)
+    except OSError:
+        return None
+    prefix = name + "-" + version + "-"
+    best = None
+    for f in sorted(files):
+        if not f.startswith(prefix) or f.endswith(".sig") or ".pkg.tar" not in f:
+            continue
+        arch = f[len(prefix):].split(".pkg.tar")[0]
+        if arch not in ARCHES:
+            continue
+        path = os.path.join(PKG_CACHE, f)
+        if os.path.isfile(path) and not os.path.islink(path):
+            best = path
+    return best
+
+
+def _q(s):
+    import shlex
+    return shlex.quote(s)
+
+
+def downgrade_plan(name, version=None, changes=None):
+    """How to go back to `version` (the version before the last update) of `name`,
+    with the split packages of the same pkgbase and the packages linked to it that
+    changed alongside. Reads only; the command is for the user to run."""
+    changes = changes if changes is not None else recent_changes()
+    if not NAME_RE.match(name or ""):
+        return {"ok": False, "error": "bad-name", "package": clip(name, 60)}
+    ch = changes.get(name) or {}
+    version = version or ch.get("old") or ""
+    if not VER_RE.match(version):
+        return {"ok": False, "error": "no-version", "package": name}
+    names = [name]
+    base = pkgbase(name)
+    for other, c in changes.items():
+        if other == name or not c.get("old") or c.get("how") == "downgraded":
+            continue
+        if base != name and pkgbase(other) == base:
+            names.append(other)
+        elif other.startswith(name + "-") and other[len(name) + 1:] in ("headers", "docs", "firmware") \
+                and strip_epoch(c["old"]) == strip_epoch(ch.get("old") or version):
+            names.append(other)
+    for group in LINKED:
+        if name in group:
+            for other in group:
+                c = changes.get(other)
+                if other not in names and c and c.get("old") and c.get("how") != "downgraded":
+                    names.append(other)
+    items, files, missing = [], [], []
+    for n in names:
+        v = version if n == name else changes[n]["old"]
+        f = cache_file(n, v)
+        items.append({"name": n, "version": v, "file": f or "", "found": bool(f)})
+        if f:
+            files.append(f)
+        else:
+            missing.append(n)
+    cmd = "sudo pacman -U " + " ".join(_q(f) for f in files) if files else ""
+    return {"ok": bool(files) and not missing, "package": name, "from": ch.get("new", ""), "to": version,
+            "items": items, "files": files, "missing": missing, "command": cmd if not missing else "",
+            "ignore": "IgnorePkg = " + " ".join(names), "cache": PKG_CACHE}
+
+
+def cmd_plan(name, version=None):
+    out(downgrade_plan(name, version))
+
+
+# ----------------------------------------------------------------- workarounds quoted in issues
+
+WA_WORDS = re.compile(r"\b(work-?arounds?|temporar\w*|downgrad\w*|in the meantime|until (?:a|the) (?:fix|new|next)|"
+                      r"roll(?:ing|ed)? back|revert(?:ing|ed)? (?:to|back)|pin(?:ned|ning)? (?:it|to|the)|ignorepkg|"
+                      r"(?:this|that) (?:fixes|fixed|solves|solved) it|fixed it for me|works? for me|worked for me|"
+                      r"solved (?:it|this|the)|resolved (?:it|by)|got it working)\b", re.I)
+WA_NOT = re.compile(r"(no (known )?work-?around|doesn'?t (fix|help|work)|didn'?t (fix|help|work)|not fixed|"
+                    r"does not (fix|help)|did not (fix|help)|still (broken|happens|fails)|no luck|don'?t (apply|work|help)|won'?t (work|help)|"
+                    r"(suggested|proposed|possible|potential) fix|the fix (is|would)|fix would|to fix this,? (change|the code))", re.I)
+CMD_START = re.compile(r"^\s*(\$ |# )?(sudo|pacman|omarchy[\w-]*|yay|paru|systemctl|echo|hyprctl|nmcli|rfkill|"
+                       r"ln|cp|mv|rm|sed|mkinitcpio|limine[\w-]*|modprobe|wpctl|pactl|downgrade|export|"
+                       r"git|tee|printf|uwsm|[A-Z_]{3,}=\S+)")
+LOGISH = re.compile(r"^\s*(\[[ \d.:-]+\]|\d{4}-\d\d-\d\d|[A-Z][a-z]{2} +\d+ \d\d:|.*\b(error|warning|failed)\b:|"
+                    r"#\d+ +0x|at 0x|Traceback|cat: |\S+: No such )")
+SOURCEISH = re.compile(r"(\bfunction\b|\bvar \b|\bconst \b|=>|\broot\.|^\s*import |^\s*[{}]\s*$|;\s*$|"
+                       r"\bproperty \w+|\breturn\b|^\s*(if|for|while) *\(|^[-+][^-+])")
+WA_HEADING = re.compile(r"work-?around|temporar|solution|how to fix|quick fix|until (?:a|the) fix", re.I)
+INSTRUCTION = re.compile(r"^(\$ )?(run|install|set|add|use|remove|disable|enable|boot|downgrade|switch|pin|edit|"
+                         r"restart|reboot|uninstall|delete|create|copy|move|replace|change|comment out|revert|"
+                         r"roll back|press|select|pick|cycling|toggling|unplugging|setting|adding|removing|"
+                         r"disabling|downgrading|reverting|sudo|pacman|omarchy|hyprctl|systemctl|nmcli|rfkill)\b", re.I)
+MAINTAINERS = ("OWNER", "MEMBER", "COLLABORATOR")
+
+
+def plain_md(text):
+    """Markdown and HTML reduced to plain text for display."""
+    t = re.sub(r"<!--.*?-->", "", text or "", flags=re.S)
+    t = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", t)
+    t = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", t)
+    t = re.sub(r"</?[a-zA-Z][^>]*>", "", t)
+    t = re.sub(r"(\*\*|__|~~)", "", t)
+    t = re.sub(r"^\s{0,3}(#{1,6}|>)\s?", "", t, flags=re.M)
+    t = re.sub(r"`([^`\n]+)`", r"\1", t)
+    return t
+
+
+def _wa_candidates(text, who, votes, url):
+    """Workaround candidates in one post: code blocks introduced as a workaround
+    (commands, not source patches or logs) and lines that say how someone got
+    around the problem."""
+    cands = []
+    text = re.sub(r"<!--.*?-->", "", text or "", flags=re.S)
+    for m in re.finditer(r"```[^\n]*\n(.*?)```", text, flags=re.S):
+        before = text[max(0, m.start() - 240):m.start()]
+        code = m.group(1).strip("\n")
+        lines = [l for l in code.split("\n") if l.strip()]
+        if not lines or len(lines) > 14:
+            continue
+        logish = sum(1 for l in lines if LOGISH.match(l)) / len(lines)
+        source = sum(1 for l in lines if SOURCEISH.search(l)) / len(lines)
+        cmdish = sum(1 for l in lines if CMD_START.match(l)) / len(lines)
+        lead_line = before.rstrip().split("\n")[-1] if before.strip() else ""
+        has_word = bool(WA_WORDS.search(before)) and not WA_NOT.search(lead_line)
+        if logish > 0.3 or source > 0.3 or not has_word or (cmdish < 0.5 and len(lines) > 3):
+            continue
+        score = 4 + (1 if cmdish >= 0.5 else 0)
+        lead = plain_md(lead_line).strip()
+        cands.append({"text": clip("\n".join(lines), 500), "lead": clip(lead, 200), "kind": "code",
+                      "score": score, "who": who, "votes": votes, "url": url})
+    rest = re.sub(r"```.*?```", "\n", text, flags=re.S)
+    heading = False
+    for line in plain_md(rest).split("\n"):
+        l = line.strip(" -*\t")
+        if not l:
+            continue
+        words = len(l.split())
+        # "Workaround", "Possible workaround (not yet confirmed)": what follows is the workaround
+        if WA_WORDS.search(l) and (l.endswith(":") or (words <= 6 and not l.endswith("."))):
+            heading = bool(WA_HEADING.search(l)) and not WA_NOT.search(l)
+            continue
+        if l.endswith(":"):
+            continue  # introduces a code block, which is judged on its own
+        if len(l) < 12 or len(l) > 400 or l.endswith("?") or l.endswith("\u2026") or WA_NOT.search(l) \
+                or (re.search(r"\bshould\b", l, re.I) and not re.search(r"work-?around", l, re.I)):
+            heading = False
+            continue
+        if "?" in l or "\u2192" in l or " => " in l:
+            heading = False
+            continue  # a question back to the reporter, not a way around
+        if not (WA_WORDS.search(l) or (heading and INSTRUCTION.match(l))):
+            heading = False
+            continue
+        score = 2 + (2 if re.search(r"work-?around", l, re.I) else 0) + (1 if re.search(r"downgrad", l, re.I) else 0) \
+            + (2 if heading else 0)
+        cands.append({"text": clip(l, 300), "lead": "", "kind": "text", "score": score, "who": who,
+                      "votes": votes, "url": url})
+        heading = False
+    return cands
+
+
+def extract_workarounds(issue, comments):
+    """The likeliest workarounds in an issue and its comments, best first (never run)."""
+    num = issue.get("number")
+    base = "https://github.com/%s/issues/%s" % (REPO, num)
+    cands = _wa_candidates(issue.get("body") or "", "reporter", int(issue.get("votes") or 0), base)
+    for c in comments or []:
+        if not isinstance(c, dict):
+            continue
+        assoc = str(c.get("author_association") or c.get("assoc") or "")
+        who = "maintainer" if assoc in MAINTAINERS else "comment"
+        votes = _votes(c.get("reactions")) if "reactions" in c else int(c.get("votes") or 0)
+        cid = c.get("id")
+        url = base + ("#issuecomment-%d" % cid if isinstance(cid, int) else "")
+        cands += _wa_candidates(str(c.get("body") or "")[:MAX_BODY], who, votes, url)
+    for c in cands:
+        c["score"] += (3 if c["who"] == "maintainer" else 0) + min(c["votes"], 6)
+    cands.sort(key=lambda c: -c["score"])
+    res, seen = [], set()
+    for c in cands:
+        key = re.sub(r"\W+", "", c["text"].lower())[:80]
+        if key in seen or c["score"] < 3:
+            continue
+        seen.add(key)
+        c.pop("score")
+        res.append(c)
+        if len(res) == 2:
+            break
+    return res
+
+
+def fetch_comments(number):
+    if FAKE_ISSUES:
+        doc = next((i for i in load_json(FAKE_ISSUES, []) if i.get("number") == number), {})
+        return doc.get("comment_list", [])
+    doc, _, _ = http_json("%s/repos/%s/issues/%d/comments?per_page=60" % (API, REPO, number))
+    return doc if isinstance(doc, list) else []
+
+
+def workarounds_for(issue):
+    comments = fetch_comments(issue["number"]) if int(issue.get("comments") or 0) > 0 else []
+    return extract_workarounds(issue, comments)
+
+
+def cmd_workarounds(n):
+    issue = None
+    if FAKE_ISSUES:
+        issue = next((i for i in load_json(FAKE_ISSUES, []) if i.get("number") == n), None)
+    else:
+        doc, _, _ = http_json("%s/repos/%s/issues/%d" % (API, REPO, n))
+        issue = slim_issue(doc) if isinstance(doc, dict) else None
+    if not issue:
+        out({"ok": False, "number": n, "workarounds": []})
+        return
+    out({"ok": True, "number": n, "workarounds": workarounds_for(issue)})
+
+
+# ----------------------------------------------------------------- community signal
+
+def short_version(v):
+    return strip_epoch(v or "").split("-")[0].lstrip("v")
+
+
+def _gh_time(s):
+    try:
+        return _dt.datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=_dt.timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _zulu(ts):
+    return _dt.datetime.fromtimestamp(ts, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def search_count(q):
+    url = "%s/search/issues?q=%s&per_page=1" % (API, urllib.request.quote(q))
+    doc, _, err = http_json(url)
+    if isinstance(doc, dict) and isinstance(doc.get("total_count"), int):
+        return doc["total_count"], err
+    return None, err or "no-answer"
+
+
+def community(target):
+    """New Omarchy issues since `target` was released, and how many the previous
+    release had in the same time. {} when it can't tell (silently)."""
+    ver = short_version(target)
+    if not ver:
+        return {}
+    rels, _, err = http_json("%s/repos/%s/releases?per_page=40" % (API, REPO))
+    if not isinstance(rels, list):
+        return {"error": err or "no-releases"}
+    dated = []
+    for r in rels:
+        if not isinstance(r, dict) or r.get("draft"):
+            continue
+        t = _gh_time(r.get("published_at") or r.get("created_at"))
+        if t:
+            dated.append((t, str(r.get("tag_name") or "").lstrip("v"), bool(r.get("prerelease"))))
+    dated.sort()
+    idx = next((k for k, d in enumerate(dated) if d[1] == ver), None)
+    if idx is None:
+        return {"version": ver, "error": "unreleased"}
+    t0 = dated[idx][0]
+    age = max(0.0, now() - t0)
+    n, err = search_count("repo:%s is:issue created:>=%s" % (REPO, _zulu(t0)))
+    if n is None:
+        return {"version": ver, "released": _zulu(t0), "days": round(age / 86400, 1), "error": err}
+    doc = {"version": ver, "released": _zulu(t0), "days": round(age / 86400, 1), "issues": n}
+    prev = next((d for d in reversed(dated[:idx]) if not d[2]), None)
+    if prev:
+        p_end = min(prev[0] + age, t0)
+        u, _ = search_count("repo:%s is:issue created:%s..%s" % (REPO, _zulu(prev[0]), _zulu(p_end)))
+        if u is not None:
+            # scale when the previous release was replaced sooner than this one has been out
+            span = max(1.0, p_end - prev[0])
+            doc["usual"] = int(round(u * (age / span))) if span < age else u
+            doc["previous"] = prev[1]
+    return doc
+
+
+# ----------------------------------------------------------------- preflight
+
+def preflight(pend=None, offline=False):
+    """Before "Update now": what would make an update or a rollback go badly.
+    Warnings only; nothing is ever blocked."""
+    items = []
+    try:
+        st = os.statvfs(ROOT + "/" if ROOT else "/")
+        free = st.f_bavail * st.f_frsize
+        gb = free / 1024 ** 3
+        items.append({"id": "disk", "ok": gb >= 10, "value": round(gb, 1),
+                      "detail": "%.0f GB free" % gb if gb >= 10 else "%.1f GB free, omarchy update needs 10 GB" % gb})
+    except OSError:
+        items.append({"id": "disk", "ok": None, "value": None, "detail": "unknown"})
+    import shutil
+    snapper = shutil.which("snapper")
+    restore = shutil.which("limine-snapper-restore") or shutil.which("omarchy-boot-sync")
+    config = os.path.exists((ROOT or "") + "/etc/snapper/configs/root")
+    ok = bool(snapper and restore and config)
+    items.append({"id": "snapshot", "ok": ok,
+                  "value": "limine" if shutil.which("limine-snapper-restore") else "systemd-boot" if restore else "",
+                  "detail": "snapper + rollback tool" if ok else "no snapper" if not snapper
+                  else "snapper not configured" if not config else "no rollback tool"})
+    ps = ROOT + "/sys/class/power_supply"
+    ac, bats = None, []
+    if os.path.isdir(ps):
+        for d in sorted(os.listdir(ps)):
+            typ = read("/sys/class/power_supply/%s/type" % d) or ""
+            if typ == "Mains" or d.startswith(("AC", "ADP", "ACAD")):
+                on = read("/sys/class/power_supply/%s/online" % d)
+                ac = ac or on == "1"
+            elif typ == "Battery" or d.startswith("BAT"):
+                cap = read("/sys/class/power_supply/%s/capacity" % d)
+                stat = read("/sys/class/power_supply/%s/status" % d) or ""
+                if cap and cap.isdigit():
+                    bats.append((int(cap), stat))
+    if not bats:
+        items.append({"id": "power", "ok": True, "value": "mains", "detail": "mains power"})
+    elif ac or any(s in ("Charging", "Full") for _, s in bats):
+        items.append({"id": "power", "ok": True, "value": "ac", "detail": "on AC power"})
+    else:
+        cap = min(c for c, _ in bats)
+        items.append({"id": "power", "ok": cap > 30, "value": cap, "detail": "battery %d%%" % cap})
+    if offline:
+        net = False
+    elif pend and pend.get("ok"):
+        net = True
+    else:
+        import socket
+        host = urllib.request.urlparse(API).hostname or "api.github.com"
+        port = urllib.request.urlparse(API).port or 443
+        try:
+            socket.create_connection((host, port), timeout=3).close()
+            net = True
+        except OSError:
+            net = False
+    items.append({"id": "network", "ok": net, "value": net, "detail": "online" if net else "offline"})
+    lock = os.path.exists((ROOT or "") + "/var/lib/pacman/db.lck")
+    if lock:
+        items.append({"id": "lock", "ok": False, "value": True, "detail": "another package operation is running"})
+    return items
+
+
+def cmd_preflight():
+    out({"ok": True, "items": preflight(load_json(os.path.join(CACHE_DIR, "pending.json"), None))})
+
+
+# ----------------------------------------------------------------- verdict
+
+# hardware words too common to make an issue about "this machine" (LUKS is the Omarchy default)
+BROAD_HARDWARE = {"laptop", "intel", "amd", "ryzen", "hybrid", "uhd", "iris", "navi", "luks", "i915", "amdgpu", "radeon"}
+
+
+def make_verdict(changes, issues, comm, pre):
+    """Safe / wait / risky with the one reason that decided it, and the factors."""
+    kernel = next((n for n in changes if KERNEL_RE.match(n)), None)
+    gpu = next((n for n in sorted(changes) if GPU_RE.match(n) and not n.startswith("lib32")), None)
+    likely = [i for i in issues if i.get("verdict") == "likely"]
+    possible = [i for i in issues if i.get("verdict") == "possible"]
+
+    def kinds(i, *ks):
+        return [r for r in i.get("reasons", []) if r["kind"] in ks]
+
+    def pinned(i):
+        # names the exact version of a package you'd get (Omarchy's own release number aside); a bug in
+        # the version you already have is no reason to hold back an update
+        return [r for r in kinds(i, "version-new") if r.get("what") not in ("omarchy", "omarchy-dev")]
+    # severe: names hardware this machine has (not just "laptop" or "Intel"), or is verified on a pinned version
+    severe = [i for i in likely if [r for r in kinds(i, "hardware") if r.get("what") not in BROAD_HARDWARE]
+              or (kinds(i, "verified") and pinned(i))]
+    strong = [i for i in likely if i in severe or pinned(i)]
+    snap = next((p for p in pre if p["id"] == "snapshot"), {})
+    no_snapshot = snap.get("ok") is False
+    busy = bool(comm.get("usual") is not None and comm.get("issues") is not None and comm.get("days", 99) < 4
+                and comm["issues"] > 1.5 * comm["usual"] + 3)
+    factors = []
+    if kernel:
+        factors.append({"kind": "kernel", "what": kernel, "version": short_version(changes[kernel]["new"])})
+    if gpu:
+        factors.append({"kind": "gpu", "what": gpu, "version": short_version(changes[gpu]["new"])})
+    if comm.get("issues") is not None:
+        factors.append({"kind": "community", "n": comm["issues"], "days": comm.get("days"),
+                        "usual": comm.get("usual"), "version": comm.get("version")})
+    factors.append({"kind": "snapshot", "ok": snap.get("ok")})
+
+    def first_pkg(lst):
+        for i in lst:
+            if i.get("packages"):
+                return i["packages"][0]
+        return ""
+    if severe or len(strong) >= 3:
+        top = severe or strong
+        return {"level": "risky", "reason": {"kind": "likely", "n": len(severe or strong), "what": first_pkg(top),
+                                             "issue": top[0]["number"]}, "factors": factors}
+    if strong or len(likely) >= 2:
+        top = strong or likely
+        return {"level": "wait", "reason": {"kind": "likely", "n": len(top), "what": first_pkg(top),
+                                            "issue": top[0]["number"]}, "factors": factors}
+    if busy:
+        return {"level": "wait", "reason": {"kind": "busy", "n": comm["issues"], "usual": comm["usual"],
+                                            "days": comm["days"]}, "factors": factors}
+    if no_snapshot and (kernel or gpu):
+        return {"level": "wait", "reason": {"kind": "noSnapshot", "what": "kernel" if kernel else "gpu"},
+                "factors": factors}
+    possible = possible + [i for i in likely if i not in strong]
+    if len(possible) >= 3:
+        return {"level": "wait", "reason": {"kind": "possible", "n": len(possible)}, "factors": factors}
+    if comm.get("issues") is not None:
+        return {"level": "safe", "reason": {"kind": "quiet", "n": comm["issues"], "days": comm.get("days"),
+                                            "usual": comm.get("usual"), "possible": len(possible)},
+                "factors": factors}
+    return {"level": "safe", "reason": {"kind": "clear", "possible": len(possible)}, "factors": factors}
+
+
+def cmd_radar(use_github=True):
+    pend = load_json(os.path.join(CACHE_DIR, "pending.json"), None)
+    if not pend:
+        res = pending()
+        pend = {"packages": res["packages"], "ok": res["ok"], "omarchy": None}
+    changes = {p["name"]: {"old": p["old"], "new": p["new"]} for p in pend.get("packages", [])}
+    installed = installed_packages()
+    known = sync_names() | set(installed)
+    profile = machine_profile()
+    issues, err = (fetch_issues(list(changes)) if changes and use_github else ([], ""))
+    found = []
+    for i in issues:
+        a = assess(i, changes, installed, known, profile)
+        if a:
+            found.append(a)
+    found.sort(key=lambda a: -a["points"])
+    found = found[:8]
+    raw = {i["number"]: i for i in issues}
+    if use_github:
+        for a in found[:4]:
+            a["workarounds"] = workarounds_for(raw.get(a["number"], a))
+    om = pend.get("omarchy") or next((p for p in pend.get("packages", []) if p["name"] in ("omarchy", "omarchy-dev")),
+                                     None)
+    comm = community(om["new"]) if (om and use_github and not FAKE_ISSUES) else {}
+    if FAKE_ISSUES and os.environ.get("UG_FAKE_COMMUNITY"):
+        comm = load_json(os.environ["UG_FAKE_COMMUNITY"], {})
+    pre = preflight(pend)
+    doc = {"ok": (not err or bool(issues)) if use_github else True, "error": err if use_github else "off",
+           "scanned": len(issues), "issues": found,
+           "likely": sum(1 for a in found if a["verdict"] == "likely"), "checked": iso(now()),
+           "machine": machine_summary(profile), "community": comm, "preflight": pre,
+           "verdict": make_verdict(changes, found, comm, pre) if changes else None}
+    save_json(os.path.join(CACHE_DIR, "radar.json"), doc)
+    out(doc)
+
+
+# ----------------------------------------------------------------- something's wrong
+
+def symptom_issues(area, changes, profile, installed, known, use_github=True):
+    """Open issues that describe this symptom, best first."""
+    if not use_github:
+        return []
+    words = set(AREAS[area]["words"])
+    related = [n for n in changes if area_weight(area, n)]
+    issues, _ = fetch_issues(related)
+    if words and not FAKE_ISSUES:
+        q = " OR ".join(sorted(words)[:5])
+        doc, _, _ = http_json("%s/search/issues?q=%s&sort=created&order=desc&per_page=30" % (
+            API, urllib.request.quote("repo:%s is:issue is:open in:title %s" % (REPO, q))))
+        have = {i["number"] for i in issues}
+        for rawi in (doc or {}).get("items", []) if isinstance(doc, dict) else []:
+            si = slim_issue(rawi)
+            if si and si["number"] not in have:
+                issues.append(si)
+    res = []
+    for i in issues:
+        toks = tokens(i.get("title", ""))
+        hit_words = [w for w in toks if w in words]
+        a = assess(i, changes, installed, known, profile) if changes else None
+        if not hit_words and not (a and any(area_weight(area, p) for p in a.get("packages", []))):
+            continue
+        if not hardware_ok(toks, profile):
+            continue
+        ment = mentioned_packages(i, changes)
+        pts = (a["points"] if a else 0) + 2 * min(len(set(hit_words)), 2) + 2 * len([m for m in ment if area_weight(area, m)])
+        reasons = (a["reasons"] if a else [])[:3]
+        if hit_words:
+            reasons = [{"kind": "symptom", "what": hit_words[0], "version": ""}] + reasons
+        res.append({"number": i["number"], "title": i["title"], "url": i["url"], "labels": i.get("labels", []),
+                    "comments": i.get("comments", 0), "created": i.get("created", ""), "points": pts,
+                    "verdict": "likely" if pts >= 6 else "possible", "packages": (a or {}).get("packages", [])[:3],
+                    "mentions": ment, "reasons": reasons[:3], "_raw": i})
+    res.sort(key=lambda x: (-x["points"], x["created"]), reverse=False)
+    res.sort(key=lambda x: -x["points"])
+    res = res[:5]
+    for r in res[:2]:
+        r["workarounds"] = workarounds_for(r["_raw"])
+    for r in res:
+        r.pop("_raw", None)
+    return res
+
+
+def hardware_ok(toks, profile):
+    """False when the words name hardware this machine doesn't have."""
+    for i, t in enumerate(toks):
+        test = HARDWARE.get(t)
+        if test is None:
+            for pre, fn in HARDWARE_PREFIX:
+                if t.startswith(pre) and t != pre:
+                    test = fn
+                    break
+        if test is not None and test(profile) is False:
+            return False
+    return True
+
+
+def cmd_symptom(area, use_github=True):
+    if area not in AREAS:
+        out({"phase": "done", "ok": False, "error": "unknown-area"})
+        return
+    state = load_json(state_path(), None) or empty_state()
+    known_ids = list(((state.get("baseline") or {}).get("checks") or {}).keys())
+    ids = [c for c in AREAS[area]["checks"] if not known_ids or c in known_ids] or AREAS[area]["checks"]
+    if area == "other":
+        ids = known_ids
+    out({"phase": "start", "area": area, "ids": ids})
+    results = []
+
+    def emit(c):
+        results.append(c)
+        out({"phase": "check", "id": c["id"], "result": c["result"], "detail": c["detail"]})
+    if ids:
+        recheck(ids, emit=emit)
+    changes = recent_changes(3)
+    installed = installed_packages()
+    known = sync_names() | set(installed)
+    profile = machine_profile()
+    rel = {n: c for n, c in changes.items() if area_weight(area, n) or is_notable(n)}
+    issues = symptom_issues(area, rel, profile, installed, known, use_github)
+    crashed = []
+    for c in results:
+        if c["id"] == "crashes" and c["result"] == "fail":
+            crashed = [w for w in tokens(c["detail"]) if w in CRASH_PACKAGE]
+    ranked = rank_culprits([area], changes, issues, crashed)
+    plans = {}
+    for r in ranked[:2]:
+        plans[r["name"]] = downgrade_plan(r["name"], r["old"], changes)
+    changed = sorted(({"name": n, "old": c.get("old", ""), "new": c.get("new", ""), "how": c.get("how", ""),
+                       "when": c.get("when"), "weight": area_weight(area, n)}
+                      for n, c in changes.items() if area_weight(area, n)),
+                     key=lambda p: (-p["weight"], p["name"]))[:12]
+    fixes = []
+    if AREAS[area]["fix"]:
+        fixes.append({"kind": "quick", "cmd": AREAS[area]["fix"]})
+    for r in ranked[:2]:
+        p = plans[r["name"]]
+        fixes.append({"kind": "downgrade", "pkg": r["name"], "to": p.get("to", ""), "ok": p.get("ok", False),
+                      "missing": p.get("missing", [])})
+    fixes.append({"kind": "snapshot"})
+    failing = [c["id"] for c in results if c["result"] == "fail"]
+    out({"phase": "done", "ok": True, "area": area, "checks": results, "failing": failing, "changed": changed,
+         "culprits": ranked, "plans": plans, "issues": issues, "fixes": fixes,
+         "sessions": len(log_sessions()[:3]), "at": now()})
+
+
+# ----------------------------------------------------------------- tell me when it's safe
+
+def cmd_watch_all(on=True):
+    state = load_json(state_path(), None) or empty_state()
+    radar = load_json(os.path.join(CACHE_DIR, "radar.json"), {})
+    pend = load_json(os.path.join(CACHE_DIR, "pending.json"), {})
+    if not on:
+        nums = set((state.get("safe") or {}).get("issues", []))
+        state["watched"] = [w for w in state.get("watched", []) if w.get("number") not in nums]
+        state["safe"] = None
+    else:
+        issues = radar.get("issues", [])
+        nums = [i["number"] for i in issues]
+        w = [x for x in state.get("watched", []) if x.get("number") not in nums]
+        for i in issues:
+            w.append({"number": i["number"], "title": i["title"], "state": "open", "since": now()})
+        state["watched"] = w[-20:]
+        om = (pend or {}).get("omarchy") or {}
+        state["safe"] = {"target": om.get("new", ""), "issues": nums, "since": now(), "done": False}
+    save_json(state_path(), state)
+    out({"ok": True, "watched": state["watched"], "safe": state.get("safe")})
+
+
+# ----------------------------------------------------------------- open the panel on a view
+
+VIEWS = ("update", "health", "history", "symptom", "problem")
+
+
+def cmd_open(view):
+    view = view if view in VIEWS else "update"
+    run(["omarchy-shell", "-q", PLUGIN_ID, "show", view], timeout=5)
+    run(["omarchy-shell", "-q", "shell", "summon", PLUGIN_ID], timeout=5)
+    out({"ok": True, "view": view})
+
+
+def cmd_install_cli():
+    """~/.local/bin/update-guard -> this helper, so `update-guard doctor` works from a TTY."""
+    bindir = os.path.join(HOME, ".local/bin")
+    link = os.path.join(bindir, "update-guard")
+    try:
+        os.makedirs(bindir, exist_ok=True)
+        if os.path.islink(link):
+            if os.path.realpath(link) == SELF:
+                out({"ok": True, "path": link, "already": True})
+                return
+            os.unlink(link)
+        elif os.path.exists(link):
+            out({"ok": False, "error": "exists", "path": link})
+            return
+        os.symlink(SELF, link)
+        out({"ok": True, "path": link})
+    except OSError as e:
+        out({"ok": False, "error": "os", "detail": clip(str(e), 120)})
+
+
+# ----------------------------------------------------------------- terminal: doctor and downgrade
+
+class Paint:
+    def __init__(self, on):
+        self.on = on
+
+    def __call__(self, code, text):
+        return "\033[%sm%s\033[0m" % (code, text) if self.on else text
+
+    def red(self, t): return self("1;31", t)
+    def green(self, t): return self("32", t)
+    def amber(self, t): return self("33", t)
+    def bold(self, t): return self("1", t)
+    def dim(self, t): return self("2", t)
+
+
+def day(ts):
+    return _dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts else "?"
+
+
+def doctor_text(state, h, paint):
+    """The plain-text recovery report, and the top culprit's plan (or None)."""
+    L = []
+    L.append(paint.bold("Update Guard doctor") + paint.dim("  v" + VERSION))
+    L.append("")
+    ups = state.get("updates", [])
+    sessions = log_sessions(30, 3)
+    last = ups[0] if ups else None
+    if last:
+        om = last.get("omarchy")
+        what = ("Omarchy %s -> %s, " % (short_version(om["old"]), short_version(om["new"]))) if om else ""
+        L.append(paint.bold("Last update: ") + "%s (%s%d packages)" % (day(last.get("end")), what, last.get("count", 0)))
+    elif sessions:
+        L.append(paint.bold("Last update: ") + "%s (%d packages, from pacman.log)" % (
+            day(sessions[0]["end"]), len(sessions[0]["packages"])))
+    else:
+        L.append(paint.bold("Last update: ") + "none recorded")
+    changes = {}
+    if last:
+        changes = {p["name"]: p for p in last.get("packages", [])}
+    elif sessions:
+        changes = dict(sessions[0]["packages"])
+    notable = [p for n, p in sorted(changes.items()) if is_notable(n)][:8]
+    for p in notable:
+        L.append("  %-24s %s -> %s" % (p["name"], short_version(p.get("old")) or "(new)",
+                                        short_version(p.get("new")) or "(removed)"))
+    L.append("")
+    if h:
+        fails = [c for c in h["checks"] if c["result"] == "fail"]
+        L.append(paint.bold("Health now: ") + ("%d checks, " % len(h["checks"])) +
+                 (paint.red("%d failing" % len(fails)) if fails else paint.green("none failing")))
+        for c in fails:
+            L.append("  " + paint.red("x ") + "%-16s %s" % (c["id"], redact(c["detail"])))
+        L.append("")
+    opens = state.get("open", [])
+    areas = sorted({CHECK_AREA.get(o["id"], "other") for o in opens}) or (
+        sorted({CHECK_AREA.get(c["id"], "other") for c in (h or {}).get("checks", []) if c["result"] == "fail"}))
+    if opens:
+        L.append(paint.bold("Stopped working after the update:"))
+        for o in opens:
+            L.append("  " + paint.red("x ") + "%-16s %s" % (o["id"], redact(o.get("detail", ""))))
+        L.append("")
+    related = state.get("related", []) if opens else []
+    if related:
+        L.append(paint.bold("Others report this too:"))
+        for r in related[:3]:
+            L.append("  #%d %s" % (r["number"], clip(r["title"], 90)))
+        L.append("")
+    ranked = rank_culprits(areas or ["other"], {n: p for n, p in changes.items()}, related, [])
+    plan = None
+    if ranked:
+        top = ranked[0]
+        L.append(paint.bold("Most likely: ") + paint.amber("%s %s -> %s" % (
+            top["name"], short_version(top["old"]), short_version(top["new"]))))
+        for r in ranked[1:3]:
+            L.append(paint.dim("  then: %s %s -> %s" % (r["name"], short_version(r["old"]), short_version(r["new"]))))
+        plan = downgrade_plan(top["name"], top["old"], changes)
+        L.append("")
+        L.append(paint.bold("Go back to %s %s:" % (top["name"], short_version(top["old"]))))
+        if plan.get("ok"):
+            L.append("  " + plan["command"])
+            L.append(paint.dim("  To keep it until a fix ships, add under [options] in /etc/pacman.conf:"))
+            L.append(paint.dim("  " + plan["ignore"]))
+        else:
+            L.append(paint.amber("  Not in the package cache: " + ", ".join(plan.get("missing") or [top["name"]])))
+            L.append(paint.dim("  Use a snapshot instead (below)."))
+        L.append("")
+    L.append(paint.bold("Restore the snapshot Omarchy took before the update:"))
+    L.append("  omarchy snapshot restore")
+    L.append(paint.dim("  or pick \"Snapshots\" in the boot menu to boot one without changing anything."))
+    L.append("")
+    return "\n".join(L), plan
+
+
+def doctor_report(state, h):
+    text, _ = doctor_text(state, h, Paint(False))
+    return redact("# Update Guard report\n\n```\n" + text + "\n```\n")
+
+
+def cmd_doctor(args):
+    tty = sys.stdin.isatty() and sys.stdout.isatty()
+    paint = Paint(sys.stdout.isatty() and "--no-color" not in args and not os.environ.get("NO_COLOR"))
+    state = load_json(state_path(), None) or empty_state()
+    h = None
+    if "--no-checks" not in args:
+        if tty:
+            sys.stdout.write(paint.dim("Running the health checks...\n"))
+            sys.stdout.flush()
+        h = health()
+    text, plan = doctor_text(state, h, paint)
+    sys.stdout.write(redact(text) + "\n")
+    if not tty or "--report" in args:
+        return 0
+    while True:
+        sys.stdout.write(paint.bold("What now?") + "\n")
+        sys.stdout.write("  1  Go back to the likely culprit" + ("" if plan and plan.get("ok") else paint.dim(" (not possible)")) + "\n")
+        sys.stdout.write("  2  Restore a snapshot (omarchy snapshot restore)\n")
+        sys.stdout.write("  3  Show the report again\n")
+        sys.stdout.write("  4  Save the report to a file\n")
+        sys.stdout.write("  q  Quit\n> ")
+        sys.stdout.flush()
+        choice = sys.stdin.readline().strip().lower()
+        if choice in ("q", "", "quit", "exit"):
+            return 0
+        if choice == "1":
+            if plan and plan.get("ok"):
+                ids = [o["id"] for o in state.get("open", [])]
+                return run_downgrade(plan, ids, paint)
+            sys.stdout.write(paint.amber("The previous version isn't in the package cache. Try 2.\n\n"))
+        elif choice == "2":
+            sys.stdout.write("Running: omarchy snapshot restore\n")
+            sys.stdout.flush()
+            return subprocess.call(["omarchy-snapshot", "restore"]) if _which("omarchy-snapshot") else \
+                subprocess.call(["omarchy", "snapshot", "restore"])
+        elif choice == "3":
+            sys.stdout.write(redact(text) + "\n")
+        elif choice == "4":
+            path = os.path.join(HOME, "update-guard-report-%s.md" % _dt.datetime.now().strftime("%Y%m%d-%H%M"))
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(doctor_report(state, h))
+            sys.stdout.write(paint.green("Saved: " + path.replace(HOME, "~", 1)) + "\n\n")
+
+
+def _which(cmd):
+    import shutil
+    return shutil.which(cmd)
+
+
+def run_downgrade(plan, check_ids, paint):
+    """In the user's own terminal, after they say yes: sudo pacman -U the cached files
+    (they type their own password), then check again and say whether it helped."""
+    sys.stdout.write("\n" + paint.bold("Going back to %s %s" % (plan["package"], short_version(plan["to"]))) + "\n")
+    for it in plan["items"]:
+        sys.stdout.write("  %-26s %s\n" % (it["name"], short_version(it["version"])))
+    sys.stdout.write("\nThis runs:\n  " + plan["command"] + "\n")
+    sys.stdout.write("Continue? [y/N] ")
+    sys.stdout.flush()
+    if sys.stdin.readline().strip().lower() not in ("y", "yes"):
+        sys.stdout.write("Nothing changed.\n")
+        return 1
+    code = subprocess.call(["sudo", "pacman", "-U"] + plan["files"])
+    state = load_json(state_path(), None) or empty_state()
+    rec = {"pkg": plan["package"], "from": plan.get("from", ""), "to": plan["to"], "at": now(),
+           "ok": code == 0, "checks": {}, "fixed": None}
+    kernel = any(KERNEL_RE.match(it["name"]) for it in plan["items"])
+    if code == 0 and kernel:
+        rec["reboot"] = True
+        sys.stdout.write("\n" + paint.amber("Restart to boot the older kernel. Update Guard checks again after the restart.") + "\n")
+    elif code == 0 and check_ids:
+        sys.stdout.write(paint.dim("\nChecking again...\n"))
+        sys.stdout.flush()
+        again = recheck(check_ids)
+        rec["checks"] = again
+        rec["fixed"] = all(again.get(i) == "pass" for i in check_ids)
+        for i in check_ids:
+            r = again.get(i, "skip")
+            mark = paint.green("ok ") if r == "pass" else paint.red("x  ") if r == "fail" else paint.dim("-  ")
+            sys.stdout.write("  %s%s\n" % (mark, i))
+        sys.stdout.write("\n" + (paint.green("That fixed it.") if rec["fixed"] else
+                                 paint.amber("It still fails. A snapshot restore puts everything back.")) + "\n")
+    elif code == 0:
+        sys.stdout.write(paint.green("\nDone.") + "\n")
+    else:
+        sys.stdout.write(paint.red("\npacman did not finish; nothing was changed.") + "\n")
+    if code == 0:
+        sys.stdout.write(paint.dim("To keep this version until a fix ships, add under [options] in /etc/pacman.conf:\n  "
+                                   + plan["ignore"] + "\n(Update Guard never edits it for you.)") + "\n")
+    state["downgrades"] = ([rec] + state.get("downgrades", []))[:10]
+    save_json(state_path(), state)
+    run(["omarchy-shell", "-q", PLUGIN_ID, "refresh"], timeout=5)
+    return 0 if code == 0 else 1
+
+
+def cmd_downgrade(args):
+    name = args[0] if args else ""
+    version = args[1] if len(args) > 1 and not args[1].startswith("--") else None
+    ids = []
+    if "--checks" in args:
+        k = args.index("--checks")
+        if k + 1 < len(args):
+            ids = [i for i in args[k + 1].split(",") if re.match(r"^[a-z0-9-]{1,32}$", i)]
+    plan = downgrade_plan(name, version)
+    paint = Paint(sys.stdout.isatty())
+    if not plan.get("ok"):
+        sys.stdout.write(paint.amber("Can't go back to %s: " % clip(name, 60)) +
+                         ("not in the package cache (%s)" % ", ".join(plan.get("missing", [])) if plan.get("missing")
+                          else plan.get("error", "unknown")) + "\n")
+        return 1
+    if not sys.stdin.isatty():
+        sys.stdout.write(plan["command"] + "\n")
+        return 0
+    return run_downgrade(plan, ids, paint)
 
 
 # ----------------------------------------------------------------- selftest
@@ -1207,26 +2493,48 @@ def selftest():
 
 
 def main(argv):
-    cmd = argv[1] if len(argv) > 1 else ""
+    args = argv[1:]
+    if os.path.basename(argv[0]) == "update-guard" and not args:
+        args = ["doctor"]
+    cmd = args[0] if args else ""
+    rest = args[1:]
+    if cmd == "doctor":
+        return cmd_doctor(rest)
+    if cmd == "downgrade":
+        return cmd_downgrade(rest)
     try:
         if cmd == "pending":
             cmd_pending()
         elif cmd == "radar":
-            cmd_radar()
+            cmd_radar(use_github="--no-github" not in rest)
+        elif cmd == "preflight":
+            cmd_preflight()
         elif cmd == "check":
-            cmd_check()
+            cmd_check(stream="--stream" in rest)
+        elif cmd == "symptom" and rest:
+            cmd_symptom(rest[0], use_github="--no-github" not in rest)
         elif cmd == "watch":
             cmd_watch()
         elif cmd == "baseline":
             cmd_baseline()
         elif cmd == "state":
             cmd_state()
-        elif cmd == "report" and len(argv) > 2:
-            cmd_report(argv[2])
-        elif cmd in ("watch-issue", "unwatch-issue") and len(argv) > 2 and argv[2].isdigit():
-            cmd_watch_issue(int(argv[2]), cmd == "watch-issue")
+        elif cmd == "report" and rest:
+            cmd_report(rest[0])
+        elif cmd == "plan" and rest:
+            cmd_plan(rest[0], rest[1] if len(rest) > 1 else None)
+        elif cmd == "workarounds" and rest and rest[0].isdigit():
+            cmd_workarounds(int(rest[0]))
+        elif cmd in ("watch-issue", "unwatch-issue") and rest and rest[0].isdigit():
+            cmd_watch_issue(int(rest[0]), cmd == "watch-issue")
+        elif cmd in ("watch-all", "unwatch-all"):
+            cmd_watch_all(cmd == "watch-all")
         elif cmd == "poll-watched":
             cmd_poll_watched()
+        elif cmd == "open":
+            cmd_open(rest[0] if rest else "update")
+        elif cmd == "install-cli":
+            cmd_install_cli()
         elif cmd == "selftest":
             selftest()
         elif cmd == "version":
@@ -1235,7 +2543,7 @@ def main(argv):
             sys.stderr.write(__doc__)
             return 2
     except Exception as e:  # always answer with JSON the panel can show
-        out({"ok": False, "error": "internal", "detail": clip(repr(e), 200)})
+        out({"ok": False, "phase": "done", "error": "internal", "detail": clip(repr(e), 200)})
         return 1
     return 0
 
