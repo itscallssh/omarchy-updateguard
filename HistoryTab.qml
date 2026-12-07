@@ -17,7 +17,7 @@ Column {
   readonly property var updates: s ? (s.watchDoc.updates || []).slice(0, 8) : []
   readonly property color dim: Qt.darker(fg, 1.45)
 
-  spacing: Style.space(10)
+  spacing: Style.space(16)
 
   GuardText {
     width: parent.width
@@ -44,19 +44,21 @@ Column {
             : stillOpen > 0 ? "broke" : regs.length > 0 ? "recovered" : modelData.reboot_pending ? "pending" : "ok"
         readonly property color dot: health === "broke" ? Commons.Color.urgent : health === "recovered" ? Commons.Color.warning
             : health === "ok" ? Commons.Color.accent : tab.dim
+        // x from the start edge, so the timeline sits on the right in Persian
+        function fromStart(px, w) { return LayoutMirroring.enabled ? width - px - w : px }
         width: tab.width
-        implicitHeight: evCol.implicitHeight + Style.space(14)
+        implicitHeight: evCol.implicitHeight + Style.space(12)
 
         // the line through the dots
         Rectangle {
-          x: Style.space(7)
+          x: ev.fromStart(Style.space(7), width)
           y: ev.index === 0 ? Style.space(8) : 0
           width: 2
           height: ev.index === tab.updates.length - 1 ? Style.space(8) : parent.height - (ev.index === 0 ? Style.space(8) : 0)
           color: Qt.rgba(tab.fg.r, tab.fg.g, tab.fg.b, 0.22)
         }
         Rectangle {
-          x: Style.space(8) - width / 2
+          x: ev.fromStart(Style.space(8) - width / 2, width)
           y: Style.space(4)
           width: Style.space(ev.health === "broke" ? 11 : 9)
           height: width
@@ -67,9 +69,9 @@ Column {
         }
         Column {
           id: evCol
-          x: Style.space(24)
+          x: ev.fromStart(Style.space(24), width)
           width: parent.width - Style.space(24)
-          spacing: Style.space(2)
+          spacing: Style.space(4)
           GuardText {
             width: parent.width
             family: tab.fontFamily
@@ -117,14 +119,14 @@ Column {
     Column {
       id: emCol
       anchors.left: emGlyph.right
-      anchors.leftMargin: Style.space(10)
+      anchors.leftMargin: Style.space(12)
       anchors.right: parent.right
-      spacing: Style.space(6)
+      spacing: Style.space(8)
       GuardText { width: parent.width; family: tab.fontFamily; color: tab.fg; font.bold: true; text: tab.ui ? tab.ui.tr("tty.title") : "" }
       GuardText { width: parent.width; family: tab.fontFamily; color: tab.dim; font.pixelSize: Style.font.caption; text: tab.ui ? tab.ui.tr("tty.how") : "" }
       Rectangle {
         width: parent.width
-        implicitHeight: cmdText.implicitHeight + Style.space(10)
+        implicitHeight: cmdText.implicitHeight + Style.space(16)
         color: Qt.rgba(0, 0, 0, 0.22)
         radius: Style.cornerRadius
         GuardText {
@@ -138,9 +140,9 @@ Column {
           text: "Ctrl+Alt+F3  \u2192  update-guard doctor"
         }
       }
-      Button {
+      GuardButton {
         visible: !!tab.s
-        bordered: !(tab.s && tab.s.cliInstalled)
+        kind: tab.s && tab.s.cliInstalled ? "link" : "secondary"
         iconText: tab.s && tab.s.cliInstalled ? "\u{F012C}" : "\u{F0415}"
         fontFamily: tab.fontFamily
         text: tab.ui ? (tab.s && tab.s.cliInstalled ? tab.ui.tr("tty.ready") : tab.ui.tr("tty.install")) : ""

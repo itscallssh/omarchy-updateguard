@@ -1,7 +1,6 @@
 import QtQuick
 import qs.Commons
 import qs.Commons as Commons
-import qs.Ui
 
 // One open issue: a strip in its severity color, the title, why it matched
 // this machine, a bell to hear when it's closed, and the workaround people
@@ -25,7 +24,7 @@ Rectangle {
   readonly property color dim: Qt.darker(fg, 1.45)
 
   width: parent ? parent.width : implicitWidth
-  implicitHeight: body.implicitHeight + Style.space(16)
+  implicitHeight: body.implicitHeight + Style.space(24)
   radius: Style.cornerRadius
   color: hover.hovered ? Style.hoverFillFor(fg, Commons.Color.accent) : Qt.rgba(fg.r, fg.g, fg.b, 0.035)
   Behavior on color { ColorAnimation { duration: Style.duration(120) } }
@@ -42,23 +41,23 @@ Rectangle {
 
   Column {
     id: body
-    anchors.left: strip.right
-    anchors.leftMargin: Style.space(10)
+    anchors.left: parent.left
+    anchors.leftMargin: Style.space(12)
     anchors.right: parent.right
-    anchors.rightMargin: Style.space(8)
+    anchors.rightMargin: Style.space(12)
     anchors.top: parent.top
-    anchors.topMargin: Style.space(8)
-    spacing: Style.space(3)
+    anchors.topMargin: Style.space(12)
+    spacing: Style.space(4)
 
     Item {
       width: parent.width
-      implicitHeight: Math.max(title.implicitHeight, bell.implicitHeight)
+      implicitHeight: title.implicitHeight
 
       GuardText {
         id: title
         anchors.left: parent.left
         anchors.right: bell.visible ? bell.left : parent.right
-        anchors.rightMargin: Style.space(6)
+        anchors.rightMargin: bell.visible ? Style.space(4) : 0
         family: card.fontFamily
         color: card.fg
         text: "#" + card.issue.number + "  " + (card.service ? card.service.plain(card.issue.title) : "")
@@ -70,28 +69,20 @@ Rectangle {
           onClicked: if (card.service) card.service.openUrl(card.issue.url)
         }
       }
-      Text {
+      FontMetrics { id: titleMetrics; font: title.font }
+      // a bell to hear when it's closed; its glyph sits on the title's first line
+      GuardButton {
         id: bell
-        textFormat: Text.PlainText
         visible: card.showBell
         anchors.right: parent.right
-        anchors.top: parent.top
-        text: card.watched ? "\u{F009E}" : "\u{F009C}"
-        color: card.watched || bellArea.containsMouse ? Commons.Color.accent : card.dim
-        font.family: card.fontFamily
-        font.pixelSize: Style.font.body + 2
-        MouseArea {
-          id: bellArea
-          anchors.fill: parent
-          anchors.margins: -Style.space(6)
-          hoverEnabled: true
-          cursorShape: Qt.PointingHandCursor
-          onClicked: if (card.service) card.service.watchIssue(card.issue.number, !card.watched)
-        }
-        PanelToolTip {
-          visible: bellArea.containsMouse
-          text: card.ui ? (card.watched ? card.ui.tr("issue.bellOn") : card.ui.tr("issue.bellOff")) : ""
-        }
+        anchors.rightMargin: -Style.space(8)
+        y: Math.round(titleMetrics.height / 2 - height / 2)
+        kind: "link"
+        foreground: card.watched ? Commons.Color.accent : card.dim
+        fontFamily: card.fontFamily
+        iconText: card.watched ? "\u{F009E}" : "\u{F009C}"
+        tooltipText: card.ui ? (card.watched ? card.ui.tr("issue.bellOn") : card.ui.tr("issue.bellOff")) : ""
+        onClicked: if (card.service) card.service.watchIssue(card.issue.number, !card.watched)
       }
     }
 
@@ -107,29 +98,15 @@ Rectangle {
     }
 
     // the workaround, folded until asked for
-    Item {
-      width: parent.width
+    GuardButton {
       visible: card.workarounds.length > 0
-      implicitHeight: waHead.implicitHeight + Style.space(4)
-      Text {
-        id: waHead
-        textFormat: Text.PlainText
-        anchors.left: parent.left
-        anchors.bottom: parent.bottom
-        text: (card.ui ? card.ui.fold(card.expanded) : "") + " " + (card.ui ? card.ui.workaroundHead(card.workarounds[0]) : "")
-        color: waArea.containsMouse ? Commons.Color.accent : card.fg
-        font.family: card.fontFamily
-        font.pixelSize: Style.font.caption
-        font.bold: true
-        MouseArea {
-          id: waArea
-          anchors.fill: parent
-          anchors.margins: -Style.space(4)
-          hoverEnabled: true
-          cursorShape: Qt.PointingHandCursor
-          onClicked: card.expanded = !card.expanded
-        }
-      }
+      kind: "link"
+      fontFamily: card.fontFamily
+      fontSize: Style.font.caption
+      bold: true
+      iconText: card.ui ? card.ui.fold(card.expanded) : ""
+      text: card.ui ? card.ui.workaroundHead(card.workarounds[0]) : ""
+      onClicked: card.expanded = !card.expanded
     }
 
     Repeater {
@@ -138,7 +115,7 @@ Rectangle {
         id: wa
         required property var modelData
         width: body.width
-        implicitHeight: waCol.implicitHeight + Style.space(12)
+        implicitHeight: Math.max(waCol.implicitHeight + Style.space(16), copyBtn.height + Style.space(8))
         radius: Style.cornerRadius
         color: Qt.rgba(0, 0, 0, 0.22)
         border.width: 1
@@ -146,11 +123,12 @@ Rectangle {
         Column {
           id: waCol
           anchors.left: parent.left
+          anchors.leftMargin: Style.space(8)
           anchors.right: copyBtn.left
-          anchors.margins: Style.space(8)
+          anchors.rightMargin: Style.space(4)
           anchors.top: parent.top
-          anchors.topMargin: Style.space(6)
-          spacing: Style.space(3)
+          anchors.topMargin: Style.space(8)
+          spacing: Style.space(4)
           GuardText {
             width: parent.width
             visible: wa.modelData.lead !== undefined && wa.modelData.lead !== ""
@@ -170,26 +148,19 @@ Rectangle {
             text: card.service ? card.service.plain(wa.modelData.text) : ""
           }
         }
-        Text {
+        GuardButton {
           id: copyBtn
-          textFormat: Text.PlainText
           anchors.right: parent.right
+          anchors.rightMargin: Style.space(4)
           anchors.top: parent.top
-          anchors.margins: Style.space(6)
-          text: copiedTimer.running ? "\u{F012C}" : "\u{F018F}"
-          color: copiedTimer.running || copyArea.containsMouse ? Commons.Color.accent : card.dim
-          font.family: card.fontFamily
-          font.pixelSize: Style.font.body
-          MouseArea {
-            id: copyArea
-            anchors.fill: parent
-            anchors.margins: -Style.space(5)
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: { if (card.service) card.service.copyText(wa.modelData.text); copiedTimer.restart() }
-          }
+          anchors.topMargin: Style.space(4)
+          kind: "link"
+          foreground: copiedTimer.running ? Commons.Color.accent : card.dim
+          fontFamily: card.fontFamily
+          iconText: copiedTimer.running ? "\u{F012C}" : "\u{F018F}"
+          tooltipText: card.ui ? card.ui.tr("wa.copy") : ""
+          onClicked: { if (card.service) card.service.copyText(wa.modelData.text); copiedTimer.restart() }
           Timer { id: copiedTimer; interval: 1600 }
-          PanelToolTip { visible: copyArea.containsMouse; text: card.ui ? card.ui.tr("wa.copy") : "" }
         }
       }
     }

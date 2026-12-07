@@ -32,12 +32,12 @@ Column {
               .filter(function(c) { return c.result !== "skip" || (s.pendingIds.indexOf(c.id) !== -1) })
   }
 
-  spacing: Style.space(10)
+  spacing: Style.space(16)
 
   // ---------------------------------------------------------------- main
   Column {
     width: parent.width
-    spacing: Style.space(10)
+    spacing: Style.space(16)
     visible: tab.mode === "main"
 
     Repeater {
@@ -47,17 +47,17 @@ Column {
         required property var modelData
         readonly property var help: tab.doc.help ? tab.doc.help[modelData.id] : null
         width: tab.width
-        implicitHeight: probCol.implicitHeight + Style.space(20)
+        implicitHeight: probCol.implicitHeight + Style.space(24)
         radius: Style.cornerRadius
         color: Qt.rgba(Commons.Color.urgent.r, Commons.Color.urgent.g, Commons.Color.urgent.b, 0.06)
         border.width: 1
         border.color: Qt.rgba(Commons.Color.urgent.r, Commons.Color.urgent.g, Commons.Color.urgent.b, 0.35)
         Column {
           id: probCol
-          x: Style.space(10)
-          y: Style.space(10)
-          width: parent.width - Style.space(20)
-          spacing: Style.space(8)
+          x: Style.space(12)
+          y: Style.space(12)
+          width: parent.width - Style.space(24)
+          spacing: Style.space(12)
           Item {
             width: parent.width
             implicitHeight: Math.max(pg.implicitHeight, pt.implicitHeight)
@@ -75,7 +75,7 @@ Column {
               anchors.left: pg.right
               anchors.leftMargin: Style.space(8)
               anchors.right: parent.right
-              spacing: Style.space(2)
+              spacing: Style.space(4)
               GuardText {
                 width: parent.width
                 family: tab.fontFamily
@@ -100,6 +100,7 @@ Column {
             others: prob.help && prob.help.culprits ? prob.help.culprits.slice(1, 3) : []
             plan: prob.help ? prob.help.plan : null
             checkIds: tab.problems.map(function(o) { return o.id })
+            urgent: true
             service: tab.s
             ui: tab.ui
             fontFamily: tab.fontFamily
@@ -111,15 +112,15 @@ Column {
 
     Flow {
       width: parent.width
-      spacing: Style.space(6)
+      spacing: Style.space(8)
       visible: tab.problems.length > 0
-      Button {
+      GuardButton {
         iconText: "\u{F03CC}"
         fontFamily: tab.fontFamily
         text: tab.ui ? tab.ui.tr("broken.report") : ""
         onClicked: if (tab.s && tab.s.lastUpdate) tab.s.makeReport(tab.s.lastUpdate.id, "open")
       }
-      Button {
+      GuardButton {
         iconText: copied.running ? "\u{F012C}" : "\u{F018F}"
         fontFamily: tab.fontFamily
         text: tab.ui ? (copied.running ? tab.ui.tr("broken.copied") : tab.ui.tr("broken.copy")) : ""
@@ -130,9 +131,9 @@ Column {
 
     Column {
       width: parent.width
-      spacing: Style.space(6)
+      spacing: Style.space(8)
       visible: tab.problems.length > 0 && (tab.doc.related || []).length > 0
-      PanelSectionHeader { text: tab.ui ? tab.ui.tr("broken.others") : ""; foreground: tab.fg; fontFamily: tab.fontFamily }
+      PanelSectionHeader { width: parent.width; text: tab.ui ? tab.ui.tr("broken.others") : ""; foreground: tab.fg; fontFamily: tab.fontFamily }
       Repeater {
         model: (tab.doc.related || []).slice(0, 3)
         delegate: IssueCard {
@@ -173,49 +174,56 @@ Column {
       }
     }
 
-    Item {
+    // the checks, with "check again" at the header's end
+    Column {
       width: parent.width
-      implicitHeight: Math.max(hHead.implicitHeight, recheck.implicitHeight)
-      PanelSectionHeader {
-        id: hHead
-        anchors.left: parent.left
-        anchors.verticalCenter: parent.verticalCenter
-        text: tab.ui ? tab.ui.tr("health.header") : ""
-        foreground: tab.fg
-        fontFamily: tab.fontFamily
+      spacing: Style.space(8)
+      Item {
+        width: parent.width
+        implicitHeight: recheck.implicitHeight
+        PanelSectionHeader {
+          id: hHead
+          anchors.left: parent.left
+          anchors.verticalCenter: parent.verticalCenter
+          text: tab.ui ? tab.ui.tr("health.header") : ""
+          foreground: tab.fg
+          fontFamily: tab.fontFamily
+        }
+        GuardButton {
+          id: recheck
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          kind: "link"
+          foreground: tab.dim
+          iconText: "\u{F0450}"
+          iconSpinning: !!tab.s && tab.s.healthRunning
+          fontFamily: tab.fontFamily
+          fontSize: Style.font.caption
+          text: tab.ui ? tab.ui.tr("health.recheck") : ""
+          onClicked: if (tab.s) tab.s.runChecks()
+        }
       }
-      Button {
-        id: recheck
-        anchors.right: parent.right
-        anchors.verticalCenter: parent.verticalCenter
-        iconText: "\u{F0450}"
-        iconSpinning: !!tab.s && tab.s.healthRunning
+      HealthChips {
+        width: parent.width
+        service: tab.s
+        checks: tab.chipList
+        running: tab.s ? tab.s.pendingIds : []
         fontFamily: tab.fontFamily
-        fontSize: Style.font.caption
-        text: tab.ui ? tab.ui.tr("health.recheck") : ""
-        onClicked: if (tab.s) tab.s.runChecks()
+        fg: tab.fg
       }
-    }
-    HealthChips {
-      width: parent.width
-      service: tab.s
-      checks: tab.chipList
-      running: tab.s ? tab.s.pendingIds : []
-      fontFamily: tab.fontFamily
-      fg: tab.fg
-    }
-    GuardText {
-      width: parent.width
-      visible: tab.chipList.length === 0
-      family: tab.fontFamily
-      color: tab.dim
-      font.pixelSize: Style.font.caption
-      text: tab.ui ? tab.ui.tr("health.none") : ""
+      GuardText {
+        width: parent.width
+        visible: tab.chipList.length === 0
+        family: tab.fontFamily
+        color: tab.dim
+        font.pixelSize: Style.font.caption
+        text: tab.ui ? tab.ui.tr("health.none") : ""
+      }
     }
 
     Rectangle {
       width: parent.width
-      implicitHeight: swRow.implicitHeight + Style.space(16)
+      implicitHeight: swRow.implicitHeight + Style.space(24)
       radius: Style.cornerRadius
       color: swArea.containsMouse ? Style.hoverFillFor(tab.fg, Commons.Color.accent) : Qt.rgba(tab.fg.r, tab.fg.g, tab.fg.b, 0.035)
       border.width: swArea.containsMouse ? Math.max(1, Style.hoverBorderWidth) : 1
@@ -223,9 +231,9 @@ Column {
       Behavior on color { ColorAnimation { duration: Style.duration(120) } }
       Item {
         id: swRow
-        x: Style.space(10)
-        y: Style.space(8)
-        width: parent.width - Style.space(20)
+        x: Style.space(12)
+        y: Style.space(12)
+        width: parent.width - Style.space(24)
         implicitHeight: Math.max(swGlyph.implicitHeight, swCol.implicitHeight)
         Text {
           id: swGlyph
@@ -240,10 +248,10 @@ Column {
         Column {
           id: swCol
           anchors.left: swGlyph.right
-          anchors.leftMargin: Style.space(10)
+          anchors.leftMargin: Style.space(12)
           anchors.right: parent.right
           anchors.verticalCenter: parent.verticalCenter
-          spacing: Style.space(1)
+          spacing: Style.space(4)
           GuardText { width: parent.width; family: tab.fontFamily; color: tab.fg; font.bold: true; text: tab.ui ? tab.ui.tr("wrong.title") : "" }
           GuardText { width: parent.width; family: tab.fontFamily; color: tab.dim; font.pixelSize: Style.font.caption; text: tab.ui ? tab.ui.tr("wrong.sub") : "" }
         }
@@ -255,15 +263,17 @@ Column {
   // ---------------------------------------------------------------- picker
   Column {
     width: parent.width
-    spacing: Style.space(10)
+    spacing: Style.space(16)
     visible: tab.mode === "picker"
     Item {
       width: parent.width
       implicitHeight: Math.max(pBack.implicitHeight, pTitle.implicitHeight)
-      Button {
+      GuardButton {
         id: pBack
         anchors.left: parent.left
         anchors.verticalCenter: parent.verticalCenter
+        kind: "link"
+        foreground: tab.dim
         iconText: tab.ui ? tab.ui.backGlyph : ""
         fontFamily: tab.fontFamily
         text: tab.ui ? tab.ui.tr("symptom.back") : ""
@@ -272,7 +282,7 @@ Column {
       GuardText {
         id: pTitle
         anchors.left: pBack.right
-        anchors.leftMargin: Style.space(8)
+        anchors.leftMargin: Style.space(12)
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
         family: tab.fontFamily

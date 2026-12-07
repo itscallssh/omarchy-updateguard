@@ -181,6 +181,7 @@
   "symptom.looking": "Checking and looking at what changed…",
   "symptom.failing": "Failing now: %1.",
   "symptom.checksPass": "The checks pass right now. If it's still broken, these are the suspects.",
+  "symptom.checksPassOnly": "The checks pass right now.",
   "symptom.noChecks": "There's no check for this; here's what changed.",
   "symptom.noCulprit": "Nothing that usually affects this changed in your last three updates.",
   "symptom.changed": "Changed in your last updates",

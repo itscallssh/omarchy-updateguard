@@ -21,21 +21,23 @@ Column {
   readonly property var pre: radar.preflight || []
   readonly property color dim: Qt.darker(fg, 1.45)
 
-  spacing: Style.space(10)
+  spacing: Style.space(16)
 
   // ---------------------------------------------------------------- nothing to update
   Rectangle {
     width: parent.width
     visible: !!tab.s && !tab.s.updateReady
-    implicitHeight: upRow.implicitHeight + Style.space(20)
+    implicitHeight: upRow.implicitHeight + Style.space(24)
     radius: Style.cornerRadius
     color: Qt.rgba(tab.fg.r, tab.fg.g, tab.fg.b, 0.035)
+    border.width: 1
+    border.color: Qt.rgba(tab.fg.r, tab.fg.g, tab.fg.b, 0.10)
     Row {
       id: upRow
-      x: Style.space(10)
-      y: Style.space(10)
-      width: parent.width - Style.space(20)
-      spacing: Style.space(10)
+      x: Style.space(12)
+      y: Style.space(12)
+      width: parent.width - Style.space(24)
+      spacing: Style.space(12)
       Text {
         id: upGlyph
         textFormat: Text.PlainText
@@ -46,7 +48,7 @@ Column {
       }
       Column {
         width: parent.width - upGlyph.width - parent.spacing
-        spacing: Style.space(2)
+        spacing: Style.space(4)
         GuardText {
           width: parent.width
           family: tab.fontFamily
@@ -70,35 +72,25 @@ Column {
   // ---------------------------------------------------------------- preflight
   Column {
     width: parent.width
-    spacing: Style.space(6)
+    spacing: Style.space(8)
     visible: !!tab.s && tab.s.updateReady && tab.pre.length > 0
-    PanelSectionHeader { text: tab.ui ? tab.ui.tr("pre.header") : ""; foreground: tab.fg; fontFamily: tab.fontFamily }
+    PanelSectionHeader { width: parent.width; text: tab.ui ? tab.ui.tr("pre.header") : ""; foreground: tab.fg; fontFamily: tab.fontFamily }
     Flow {
       width: parent.width
-      spacing: Style.space(6)
+      spacing: Style.spacing.sm
       Repeater {
         model: tab.pre
-        delegate: Rectangle {
+        delegate: GuardChip {
           id: pchip
           required property var modelData
-          readonly property bool warn: modelData.ok === false
-          height: pl.implicitHeight + Style.space(8)
-          width: pl.implicitWidth + Style.space(16)
-          radius: height / 2
-          color: warn ? Qt.rgba(Commons.Color.warning.r, Commons.Color.warning.g, Commons.Color.warning.b, 0.10) : "transparent"
-          border.width: 1
-          border.color: warn ? Commons.Color.warning : Qt.rgba(tab.fg.r, tab.fg.g, tab.fg.b, 0.18)
-          Text {
-            id: pl
-            textFormat: Text.PlainText
-            anchors.centerIn: parent
-            text: tab.ui ? tab.ui.preText(pchip.modelData) : ""
-            color: pchip.warn ? Commons.Color.warning : tab.fg
-            font.family: tab.fontFamily
-            font.pixelSize: Style.font.caption
-          }
+          alert: modelData.ok === false
+          alertColor: Commons.Color.warning
+          foreground: tab.fg
+          fontFamily: tab.fontFamily
+          glyph: tab.ui ? tab.ui.preGlyph(modelData) : ""
+          text: tab.ui ? tab.ui.preLabel(modelData) : ""
           HoverHandler { id: phov }
-          PanelToolTip { visible: phov.hovered && pchip.warn; text: tab.ui ? tab.ui.preHelp(pchip.modelData) : "" }
+          PanelToolTip { visible: phov.hovered && pchip.alert; text: tab.ui ? tab.ui.preHelp(pchip.modelData) : "" }
         }
       }
     }
@@ -142,7 +134,7 @@ Column {
   // ---------------------------------------------------------------- known issues
   Column {
     width: parent.width
-    spacing: Style.space(6)
+    spacing: Style.space(8)
     visible: !!tab.s && tab.s.updateReady
 
     Item {
@@ -205,7 +197,7 @@ Column {
         font.pixelSize: Style.font.caption
         text: !tab.ui ? "" : tab.s && tab.s.safeWatching ? tab.ui.trn("safe.watching", tab.issues.length) : tab.ui.tr("safe.hint")
       }
-      Button {
+      GuardButton {
         id: safeBtn
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
@@ -220,9 +212,10 @@ Column {
   // ---------------------------------------------------------------- what changes
   Column {
     width: parent.width
-    spacing: Style.space(4)
+    spacing: Style.space(8)
     visible: !!tab.s && tab.s.updateReady && (tab.pend.packages || []).length > 0
     PanelSectionHeader {
+      width: parent.width
       text: tab.ui ? tab.ui.tr("changes.header") + "  \u00b7  " + tab.ui.trn("sub.packages", tab.pend.count || 0) : ""
       foreground: tab.fg
       fontFamily: tab.fontFamily
@@ -234,7 +227,8 @@ Column {
       fontFamily: tab.fontFamily
       fg: tab.fg
     }
-    Button {
+    GuardButton {
+      kind: "link"
       fontFamily: tab.fontFamily
       iconText: "\u{F0219}"
       text: tab.ui ? tab.ui.tr("action.whatsNew") : ""

@@ -85,6 +85,11 @@ Item {
   }
 
   readonly property Item focusItem: keys
+  // room kept at the right of the scrolling body for its scroll bar, only
+  // when it scrolls. Stable: narrowing only makes the content taller, so a
+  // body that scrolls at full width still scrolls with the lane taken out.
+  readonly property real scrollLane: bodyScrolls ? Style.space(10) : 0
+  property bool bodyScrolls: false
   implicitWidth: Style.space(420)
   implicitHeight: column.implicitHeight
 
@@ -147,12 +152,20 @@ Item {
     if (d.reboot) return base + " " + tr("down.reboot")
     return base
   }
-  function preText(p) {
-    if (p.id === "disk") return "\u{F02CA} " + (p.value !== null && p.value !== undefined ? fmt("pre.disk", num(Math.round(p.value))) : tr("pre.diskUnknown"))
-    if (p.id === "snapshot") return "\u{F006F} " + (p.ok ? tr("pre.snapshot") : tr("pre.noSnapshot"))
-    if (p.id === "power") return (p.value === "ac" || p.value === "mains" ? "\u{F06A5} " + tr("pre.ac") : "\u{F0079} " + fmt("pre.battery", num(p.value)))
-    if (p.id === "network") return "\u{F059F} " + (p.ok ? tr("pre.online") : tr("pre.offline"))
-    if (p.id === "lock") return "\u{F033E} " + tr("pre.lock")
+  function preGlyph(p) {
+    if (p.id === "disk") return "\u{F02CA}"
+    if (p.id === "snapshot") return "\u{F006F}"
+    if (p.id === "power") return p.value === "ac" || p.value === "mains" ? "\u{F06A5}" : "\u{F0079}"
+    if (p.id === "network") return "\u{F059F}"
+    if (p.id === "lock") return "\u{F033E}"
+    return ""
+  }
+  function preLabel(p) {
+    if (p.id === "disk") return p.value !== null && p.value !== undefined ? fmt("pre.disk", num(Math.round(p.value))) : tr("pre.diskUnknown")
+    if (p.id === "snapshot") return p.ok ? tr("pre.snapshot") : tr("pre.noSnapshot")
+    if (p.id === "power") return p.value === "ac" || p.value === "mains" ? tr("pre.ac") : fmt("pre.battery", num(p.value))
+    if (p.id === "network") return p.ok ? tr("pre.online") : tr("pre.offline")
+    if (p.id === "lock") return tr("pre.lock")
     return p.id
   }
   function preHelp(p) { return tr("preHelp." + p.id) }
@@ -276,7 +289,7 @@ Item {
             anchors.leftMargin: Style.space(12)
             anchors.right: wrongBtn.left
             anchors.rightMargin: Style.space(8)
-            spacing: Style.space(3)
+            spacing: Style.space(4)
             GuardText {
               width: parent.width
               family: root.fontFamily
@@ -347,12 +360,13 @@ Item {
 
         Flow {
           width: parent.width
-          spacing: Style.space(6)
+          spacing: Style.space(8)
           // the one thing to do next
-          Button {
+          GuardButton {
             id: primary
-            bordered: true
+            kind: "primary"
             fontFamily: root.fontFamily
+            tone: root.moodColor
             foreground: root.mood === "broken" ? Commons.Color.urgent : root.fg
             iconText: {
               if (root.mood === "broken") return root.firstHelp && root.firstHelp.plan && root.firstHelp.plan.ok ? "\u{F054C}" : "\u{F087E}"
@@ -381,7 +395,7 @@ Item {
               else { root.s.refresh(); root.s.runChecks() }
             }
           }
-          Button {
+          GuardButton {
             visible: root.mood === "risky" || root.mood === "wait"
             fontFamily: root.fontFamily
             iconText: "\u{F06B0}"
@@ -471,15 +485,6 @@ Item {
           }
         }
       }
-      Text {
-        anchors.right: parent.right
-        anchors.verticalCenter: tabRow.verticalCenter
-        textFormat: Text.PlainText
-        text: "1 2 3"
-        color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.30)
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
-      }
       // the line under the tabs, with the current one marked
       Rectangle {
         anchors.bottom: parent.bottom
@@ -506,19 +511,26 @@ Item {
       implicitHeight: Math.min(current.implicitHeight, root.maxBodyHeight)
       height: implicitHeight
       readonly property Item current: root.tab === 0 ? updateTab : root.tab === 1 ? healthTab : historyTab
+      readonly property bool overflows: current.implicitHeight > root.maxBodyHeight
+      onOverflowsChanged: root.bodyScrolls = overflows
+      Component.onCompleted: root.bodyScrolls = overflows
 
       Flickable {
         id: flick
         anchors.fill: parent
         clip: true
         contentWidth: width
+        // the scroll bar's lane: content always stops short of it, so the
+        // layout doesn't shift when the bar appears
+        readonly property real contentRoom: width - root.scrollLane
         contentHeight: parent.current.implicitHeight
         boundsBehavior: Flickable.StopAtBounds
         interactive: contentHeight > height
 
         UpdateTab {
           id: updateTab
-          width: flick.width
+          x: root.rtl ? root.scrollLane : 0
+          width: flick.contentRoom
           visible: root.tab === 0
           service: root.s
           ui: root
@@ -527,7 +539,8 @@ Item {
         }
         HealthTab {
           id: healthTab
-          width: flick.width
+          x: root.rtl ? root.scrollLane : 0
+          width: flick.contentRoom
           visible: root.tab === 1
           mode: root.healthMode
           service: root.s
@@ -538,7 +551,8 @@ Item {
         }
         HistoryTab {
           id: historyTab
-          width: flick.width
+          x: root.rtl ? root.scrollLane : 0
+          width: flick.contentRoom
           visible: root.tab === 2
           service: root.s
           ui: root
@@ -550,8 +564,8 @@ Item {
       // a thin bar shows there's more below
       Rectangle {
         anchors.right: parent.right
-        width: 2
-        radius: 1
+        width: Style.space(3)
+        radius: width / 2
         visible: flick.contentHeight > flick.height
         color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.25)
         height: Math.max(Style.space(20), flick.height * flick.height / Math.max(1, flick.contentHeight))

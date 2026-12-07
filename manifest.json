@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.itscallssh.updateguard",
   "name": "Update Guard",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "author": "itscallssh",
   "license": "MIT",
   "description": "Update with confidence, and get back fast when an update breaks something. Before an update: a clear verdict (safe, wait, risky) from the open Omarchy issues that match your hardware and the exact versions you'd get, how the community is taking the release, workarounds people posted, and a preflight. After it: the same health checks as before, the likely culprit package, and one click to go back to its cached previous version or to Omarchy's snapshot. Works from a TTY too (update-guard doctor). Read-only: it never runs sudo or changes packages by itself.",

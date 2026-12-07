@@ -31,15 +31,20 @@ Column {
   readonly property var culprits: doc && doc.culprits ? doc.culprits : []
   readonly property var quick: doc ? (doc.fixes || []).filter(function(f) { return f.kind === "quick" }) : []
 
-  spacing: Style.space(10)
+  readonly property var changed: doc ? (doc.changed || []) : []
 
+  spacing: Style.space(16)
+
+  // Back, then the area's name
   Item {
     width: parent.width
-    implicitHeight: Math.max(backBtn.implicitHeight, title.implicitHeight)
-    Button {
+    implicitHeight: backBtn.implicitHeight
+    GuardButton {
       id: backBtn
       anchors.left: parent.left
       anchors.verticalCenter: parent.verticalCenter
+      kind: "link"
+      foreground: sr.dim
       iconText: sr.ui ? sr.ui.backGlyph : ""
       fontFamily: sr.fontFamily
       text: sr.ui ? sr.ui.tr("symptom.back") : ""
@@ -48,8 +53,9 @@ Column {
     GuardText {
       id: title
       anchors.left: backBtn.right
-      anchors.leftMargin: Style.space(8)
+      anchors.leftMargin: Style.space(12)
       anchors.right: spin.left
+      anchors.rightMargin: Style.space(8)
       anchors.verticalCenter: parent.verticalCenter
       family: sr.fontFamily
       color: sr.fg
@@ -70,132 +76,108 @@ Column {
     }
   }
 
-  HealthChips {
+  // its checks, live, and what they say
+  Column {
     width: parent.width
-    visible: sr.liveList.length > 0
-    service: sr.s
-    checks: sr.liveList
-    running: sr.s ? sr.s.symptomPending : []
-    fontFamily: sr.fontFamily
-    fg: sr.fg
+    spacing: Style.space(8)
+    HealthChips {
+      width: parent.width
+      visible: sr.liveList.length > 0
+      service: sr.s
+      checks: sr.liveList
+      running: sr.s ? sr.s.symptomPending : []
+      fontFamily: sr.fontFamily
+      fg: sr.fg
+    }
+    GuardText {
+      width: parent.width
+      family: sr.fontFamily
+      color: sr.failing.length ? Commons.Color.urgent : sr.dim
+      font.pixelSize: Style.font.caption
+      text: !sr.ui ? "" : sr.s && sr.s.symptomBusy && !sr.doc ? sr.ui.tr("symptom.looking")
+          : sr.failing.length ? sr.ui.fmt("symptom.failing", sr.failing.map(function(c) { return sr.s.checkName(c.id) }).join(", "))
+          : sr.liveList.length ? (sr.doc && !sr.culprits.length ? sr.ui.tr("symptom.checksPassOnly") : sr.ui.tr("symptom.checksPass"))
+          : sr.ui.tr("symptom.noChecks")
+    }
   }
 
-  GuardText {
-    width: parent.width
-    family: sr.fontFamily
-    color: sr.failing.length ? Commons.Color.urgent : sr.dim
-    font.pixelSize: Style.font.caption
-    text: !sr.ui ? "" : sr.s && sr.s.symptomBusy && !sr.doc ? sr.ui.tr("symptom.looking")
-        : sr.failing.length ? sr.ui.fmt("symptom.failing", sr.failing.map(function(c) { return sr.s.checkName(c.id) }).join(", "))
-        : sr.liveList.length ? sr.ui.tr("symptom.checksPass") : sr.ui.tr("symptom.noChecks")
-  }
-
-  // the likely culprit and the ways back
+  // the likely culprit and the ways back (or, with no culprit, one line
+  // saying so), with Omarchy's quick fix for this area beside them
   Rectangle {
     width: parent.width
     visible: !!sr.doc
-    implicitHeight: culpritCard.implicitHeight + Style.space(20)
+    implicitHeight: culpritCard.implicitHeight + Style.space(24)
     radius: Style.cornerRadius
     color: Qt.rgba(sr.fg.r, sr.fg.g, sr.fg.b, 0.035)
     border.width: 1
-    border.color: Qt.rgba(sr.fg.r, sr.fg.g, sr.fg.b, 0.08)
+    border.color: Qt.rgba(sr.fg.r, sr.fg.g, sr.fg.b, 0.10)
     CulpritCard {
       id: culpritCard
-      x: Style.space(10)
-      y: Style.space(10)
-      width: parent.width - Style.space(20)
+      x: Style.space(12)
+      y: Style.space(12)
+      width: parent.width - Style.space(24)
       culprit: sr.culprits.length ? sr.culprits[0] : null
       others: sr.culprits.slice(1, 3)
       plan: sr.culprits.length && sr.doc && sr.doc.plans ? sr.doc.plans[sr.culprits[0].name] : null
       checkIds: sr.liveList.map(function(c) { return c.id })
+      note: !sr.ui ? "" : sr.changed.length ? sr.ui.tr("symptom.noCulprit") : sr.ui.tr("symptom.nothingChanged")
+      quick: sr.quick.map(function(f) { return f.cmd })
       service: sr.s
       ui: sr.ui
       fontFamily: sr.fontFamily
       fg: sr.fg
     }
-    GuardText {
-      visible: sr.culprits.length === 0
-      x: Style.space(10)
-      y: Style.space(10)
-      width: parent.width - Style.space(20)
-      family: sr.fontFamily
-      color: sr.dim
-      font.pixelSize: Style.font.caption
-      text: sr.ui ? sr.ui.tr("symptom.noCulprit") : ""
-    }
   }
 
-  // quick fixes Omarchy ships for this area
-  Flow {
+  Column {
     width: parent.width
-    spacing: Style.space(6)
-    visible: sr.quick.length > 0
-    Repeater {
-      model: sr.quick
-      delegate: Button {
-        required property var modelData
-        iconText: "\u{F0709}"
-        fontFamily: sr.fontFamily
-        text: sr.ui ? sr.ui.tr("fix." + modelData.cmd) : ""
-        onClicked: if (sr.s) sr.s.quickFix(modelData.cmd)
+    spacing: Style.space(8)
+    visible: sr.changed.length > 0
+    PanelSectionHeader { width: parent.width; text: sr.ui ? sr.ui.tr("symptom.changed") : ""; foreground: sr.fg; fontFamily: sr.fontFamily }
+    Column {
+      width: parent.width
+      spacing: Style.space(4)
+      Repeater {
+        model: sr.changed.slice(0, 8)
+        delegate: Item {
+          id: ch
+          required property var modelData
+          readonly property bool isTop: sr.culprits.length > 0 && sr.culprits[0].name === modelData.name
+          width: sr.width
+          implicitHeight: cn.implicitHeight
+          GuardText {
+            id: cn
+            anchors.left: parent.left
+            width: Math.min(implicitWidth, parent.width * 0.5)
+            family: sr.fontFamily
+            wrapMode: Text.NoWrap
+            elide: Text.ElideRight
+            font.pixelSize: Style.font.bodySmall
+            font.bold: ch.isTop
+            color: ch.isTop ? Commons.Color.warning : sr.fg
+            text: ch.modelData.name
+          }
+          GuardText {
+            anchors.left: cn.right
+            anchors.leftMargin: Style.space(8)
+            anchors.right: parent.right
+            family: sr.fontFamily
+            wrapMode: Text.NoWrap
+            elide: Text.ElideRight
+            font.pixelSize: Style.font.bodySmall
+            color: sr.dim
+            text: sr.ui ? sr.ui.move(ch.modelData.old, ch.modelData.new) + "  \u00b7  " + sr.ui.day(ch.modelData.when) : ""
+          }
+        }
       }
     }
   }
 
   Column {
     width: parent.width
-    spacing: Style.space(3)
-    visible: !!sr.doc && (sr.doc.changed || []).length > 0
-    PanelSectionHeader { text: sr.ui ? sr.ui.tr("symptom.changed") : ""; foreground: sr.fg; fontFamily: sr.fontFamily }
-    Repeater {
-      model: sr.doc ? (sr.doc.changed || []).slice(0, 8) : []
-      delegate: Item {
-        id: ch
-        required property var modelData
-        readonly property bool isTop: sr.culprits.length > 0 && sr.culprits[0].name === modelData.name
-        width: sr.width
-        implicitHeight: cn.implicitHeight + Style.space(3)
-        GuardText {
-          id: cn
-          anchors.left: parent.left
-          anchors.leftMargin: Style.space(4)
-          width: Math.min(implicitWidth, parent.width * 0.5)
-          family: sr.fontFamily
-          wrapMode: Text.NoWrap
-          elide: Text.ElideRight
-          font.pixelSize: Style.font.caption + 1
-          font.bold: ch.isTop
-          color: ch.isTop ? Commons.Color.warning : sr.fg
-          text: ch.modelData.name
-        }
-        GuardText {
-          anchors.left: cn.right
-          anchors.leftMargin: Style.space(8)
-          anchors.right: parent.right
-          family: sr.fontFamily
-          wrapMode: Text.NoWrap
-          elide: Text.ElideRight
-          font.pixelSize: Style.font.caption + 1
-          color: sr.dim
-          text: sr.ui ? sr.ui.move(ch.modelData.old, ch.modelData.new) + "  \u00b7  " + sr.ui.day(ch.modelData.when) : ""
-        }
-      }
-    }
-  }
-  GuardText {
-    width: parent.width
-    visible: !!sr.doc && (sr.doc.changed || []).length === 0
-    family: sr.fontFamily
-    color: sr.dim
-    font.pixelSize: Style.font.caption
-    text: sr.ui ? sr.ui.tr("symptom.nothingChanged") : ""
-  }
-
-  Column {
-    width: parent.width
-    spacing: Style.space(6)
+    spacing: Style.space(8)
     visible: !!sr.doc && (sr.doc.issues || []).length > 0
-    PanelSectionHeader { text: sr.ui ? sr.ui.tr("symptom.issues") : ""; foreground: sr.fg; fontFamily: sr.fontFamily }
+    PanelSectionHeader { width: parent.width; text: sr.ui ? sr.ui.tr("symptom.issues") : ""; foreground: sr.fg; fontFamily: sr.fontFamily }
     Repeater {
       model: sr.doc ? (sr.doc.issues || []).slice(0, 4) : []
       delegate: IssueCard {
